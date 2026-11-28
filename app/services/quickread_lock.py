@@ -137,11 +137,37 @@ def _unlink_lock(lock_path: Path) -> bool:
 def _process_exists(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        return _windows_process_exists(pid)
     try:
         os.kill(pid, 0)
+    except PermissionError:
+        return True
     except OSError:
         return False
     return True
+
+
+def _windows_process_exists(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    # Signal 0 is CTRL_C_EVENT on Windows, so inspect a process handle instead.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        # ERROR_INVALID_PARAMETER identifies a missing PID; other errors are uncertain.
+        return ctypes.get_last_error() != 87
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0 means exited
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _int_or_none(value: Any) -> int | None:

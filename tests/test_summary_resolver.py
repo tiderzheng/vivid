@@ -1,4 +1,9 @@
+from __future__ import annotations
+
 import json
+from pathlib import Path
+
+import pytest
 
 from app.models.runtime import RuntimeOptions
 from app.subsystems.summary import build_summary_prompt_config
@@ -386,26 +391,37 @@ def test_build_summary_provider_configs_respects_store_order_with_runtime_silico
     assert resolved[1].api_key == "sk-runtime"
 
 
-def test_build_summary_provider_configs_respects_disabled_siliconflow_with_runtime_key(tmp_path):
+@pytest.mark.parametrize("provider_id", ["siliconflow", "dashscope"])
+@pytest.mark.parametrize("with_active_provider", [False, True])
+def test_build_summary_provider_configs_respects_disabled_providers_with_runtime_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider_id: str, with_active_provider: bool,
+) -> None:
     providers_path = tmp_path / "summary-providers.json"
     providers_path.write_text(
         json.dumps(
             {
                 "items": [
                     {
-                        "id": "siliconflow",
+                        "id": provider_id,
                         "name": "SiliconFlow",
                         "base_url": "https://store.example.com/v1/chat/completions",
                         "model": "store-model",
-                        "api_key_env": "SILICONFLOW_API_KEY",
+                        "api_key_env": f"{provider_id.upper()}_API_KEY",
                         "enabled": False,
                     }
-                ],
+                ] + ([{
+                    "id": "custom",
+                    "name": "Custom OpenAI",
+                    "base_url": "https://custom.example.com/v1/chat/completions",
+                    "model": "custom-model",
+                    "api_key_env": "CUSTOM_API_KEY",
+                }] if with_active_provider else []),
             },
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
+    monkeypatch.setenv("CUSTOM_API_KEY", "sk-custom")
     options = RuntimeOptions(
         source="https://example.com/video",
         project_name="summary",
@@ -428,8 +444,8 @@ def test_build_summary_provider_configs_respects_disabled_siliconflow_with_runti
         transcribe_timeout=30,
         ocr_timeout=30,
         llm_max_chars=8000,
-        siliconflow_api_key="sk-runtime",
-        dashscope_api_key=None,
+        siliconflow_api_key="sk-runtime" if provider_id == "siliconflow" else None,
+        dashscope_api_key="sk-runtime" if provider_id == "dashscope" else None,
         siliconflow_base_url="https://runtime.example.com/v1/chat/completions",
         dashscope_base_url="https://example.com/ds",
         siliconflow_model="runtime-model",
@@ -457,7 +473,7 @@ def test_build_summary_provider_configs_respects_disabled_siliconflow_with_runti
 
     resolved = build_summary_provider_configs(options)
 
-    assert resolved == []
+    assert [item.provider_id for item in resolved] == (["custom"] if with_active_provider else [])
 
 
 def test_build_summary_provider_configs_uses_store_model_for_runtime_siliconflow_key(tmp_path, monkeypatch):

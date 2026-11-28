@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,8 @@ from app.models.runtime import RuntimeOptions
 from app.models.summary import SummaryResult
 from app.models.transcript import TranscriptResult
 from app.pipeline.orchestrator import run_quickread
-from app.services.quickread_lock import QuickreadLock
+from app.services import quickread_lock
+from app.services.quickread_lock import QuickreadLock, _process_exists
 
 
 def _make_options(tmp_path: Path) -> RuntimeOptions:
@@ -121,3 +123,23 @@ def test_quickread_lock_does_not_remove_replaced_lock_on_exit(tmp_path):
 
     assert lock_path.exists()
     assert "second" in lock_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process checks use native handles")
+def test_process_exists_does_not_signal_windows_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_kill(_pid: int, _signal: int) -> None:
+        raise AssertionError("Checking a Windows PID must not send a control event")
+
+    monkeypatch.setattr("app.services.quickread_lock.os.kill", fail_kill)
+
+    assert _process_exists(os.getpid())
+    assert not _process_exists(99999999)
+
+
+def test_process_exists_preserves_lock_when_posix_process_access_is_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    def deny_kill(_pid: int, _signal: int) -> None:
+        raise PermissionError("process belongs to another user")
+
+    monkeypatch.setattr(quickread_lock, "os", SimpleNamespace(name="posix", kill=deny_kill))
+
+    assert _process_exists(12345)

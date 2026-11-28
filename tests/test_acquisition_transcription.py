@@ -1,9 +1,15 @@
+from __future__ import annotations
+
 from pathlib import Path
 
+import pytest
+
 from app.adapters.ears4 import Ears4Response
+from app.exceptions import VividError
 from app.models.runtime import RuntimeOptions
 from app.pipeline.acquisition import acquire_transcript
 from app.subsystems.transcription.engine import InternalTranscriptionResult
+from app.subsystems.transcription.models import TranscriptionRequestConfig
 from app.subsystems.vision import HardSubtitleProbeResult
 
 
@@ -102,6 +108,65 @@ def test_acquire_transcript_falls_back_to_ears4_in_auto_mode(tmp_path, monkeypat
     result = acquire_transcript(_build_options(tmp_path, backend="auto"), "local", workdir)
     assert result.text == "ears4 ok"
     assert result.acquisition_method == "Ears4 Whisper base"
+
+
+@pytest.mark.parametrize("filename", ["input.mp4", "input.wav"])
+def test_acquire_transcript_uses_explicit_ears4_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str,
+) -> None:
+    media_path = tmp_path / filename
+    media_path.write_text("x", encoding="utf-8")
+    options = _build_options(tmp_path, backend="ears4_api")
+    calls = []
+
+    def fake_ears4(
+        _adapter: object, source_path: Path, timeout_seconds: int, request_config: TranscriptionRequestConfig,
+    ) -> Ears4Response:
+        calls.append(source_path)
+        assert timeout_seconds == options.transcribe_timeout
+        assert request_config.model == "base"
+        return Ears4Response(transcript="explicit ears4 ok")
+
+    def fail_other_backend(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Explicit Ears4 transcription must not use internal transcription or OCR")
+
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr("app.pipeline.acquisition.Ears4Adapter.transcribe", fake_ears4)
+    monkeypatch.setattr("app.pipeline.acquisition.InternalTranscriptionEngine.transcribe", fail_other_backend)
+    monkeypatch.setattr("app.pipeline.acquisition._extract_video_text", fail_other_backend)
+
+    result = acquire_transcript(options, "local", tmp_path / "work")
+
+    assert calls == [media_path]
+    assert result.text == "explicit ears4 ok"
+    assert result.acquisition_method == "Ears4 Whisper base"
+
+
+@pytest.mark.parametrize("filename", ["input.mp4", "input.wav"])
+def test_acquire_transcript_handles_explicit_ears4_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str,
+) -> None:
+    media_path = tmp_path / filename
+    media_path.write_text("x", encoding="utf-8")
+    options = _build_options(tmp_path, backend="ears4_api")
+    calls = []
+
+    def fail_ears4(_adapter: object, source_path: Path, *_args: object) -> None:
+        calls.append(source_path)
+        raise RuntimeError("Ears4 unavailable")
+
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr("app.pipeline.acquisition.Ears4Adapter.transcribe", fail_ears4)
+    monkeypatch.setattr("app.pipeline.acquisition._extract_video_text", lambda *_args: "ocr fallback")
+
+    if filename.endswith(".mp4"):
+        result = acquire_transcript(options, "local", tmp_path / "work")
+        assert result.text == "ocr fallback"
+    else:
+        with pytest.raises(VividError, match="OCR fallback is unavailable for non-video media"):
+            acquire_transcript(options, "local", tmp_path / "work")
+
+    assert calls == [media_path]
 
 
 def test_acquire_transcript_uses_internal_ocr_fallback(tmp_path, monkeypatch):

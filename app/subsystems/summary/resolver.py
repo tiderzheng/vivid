@@ -83,6 +83,7 @@ def build_summary_provider_configs(options: RuntimeOptions) -> list[SummaryProvi
         if (
             options.dashscope_api_key
             and options.dashscope_model
+            and "dashscope" not in disabled_provider_ids
             and not any(item.provider_id == "dashscope" for item in resolved)
         ):
             resolved.append(

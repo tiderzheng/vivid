@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import subprocess
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -1622,6 +1625,58 @@ def test_web_job_cancel_terminates_running_worker_process(tmp_path):
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5)
+
+
+def test_web_job_records_worker_input_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _build_settings(tmp_path)
+    manager = WebJobManager(tmp_path / "jobs.json")
+    values = {"source": "https://example.com/demo"}
+
+    def fail_input(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("worker input is not writable")
+
+    with manager.executor:
+        monkeypatch.setattr(manager.executor, "submit", lambda *_args: None)
+        monkeypatch.setattr("app.web._write_worker_input", fail_input)
+        queued = manager.submit(settings, values)
+
+        manager._run_job_subprocess(settings, queued["job_id"], values)
+
+    job = manager.get_job(queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["error"] == "worker input is not writable"
+    assert job["worker_pid"] is None
+
+
+def test_web_job_terminates_worker_after_monitor_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _build_settings(tmp_path)
+    manager = WebJobManager(tmp_path / "jobs.json")
+    values = {"source": "https://example.com/demo"}
+    process = SimpleNamespace(pid=12345, returncode=None)
+    process.poll = lambda: process.returncode
+    terminated_pids = []
+
+    def fail_events(*_args: object, **_kwargs: object) -> None:
+        raise OSError("worker event read failed")
+
+    def terminate_worker(pid: int, **_kwargs: object) -> None:
+        terminated_pids.append(pid)
+        process.returncode = -1
+
+    with manager.executor:
+        monkeypatch.setattr(manager.executor, "submit", lambda *_args: None)
+        monkeypatch.setattr("app.web._start_worker_process", lambda *_args, **_kwargs: process)
+        monkeypatch.setattr("app.web._terminate_process_tree", terminate_worker)
+        monkeypatch.setattr(manager, "_drain_worker_events", fail_events)
+        queued = manager.submit(settings, values)
+
+        manager._run_job_subprocess(settings, queued["job_id"], values)
+
+    job = manager.get_job(queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["error"] == "worker event read failed"
+    assert terminated_pids == [process.pid]
+    assert not manager.running_processes
 
 
 def test_web_worker_input_does_not_persist_credentials(tmp_path, monkeypatch):

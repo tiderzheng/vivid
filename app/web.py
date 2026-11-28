@@ -395,18 +395,17 @@ class WebJobManager:
                 return
 
         worker_dir = settings.data_dir / "web_ui" / "workers" / job_id
-        worker_dir.mkdir(parents=True, exist_ok=True)
         input_path = worker_dir / "input.json"
         events_path = worker_dir / "events.jsonl"
         result_path = worker_dir / "result.json"
         stdout_path = worker_dir / "stdout.log"
         stderr_path = worker_dir / "stderr.log"
-        worker_env = _build_worker_env(settings, values)
-        _write_worker_input(input_path, settings, values)
-
         process: subprocess.Popen | None = None
         seen_events = 0
         try:
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            worker_env = _build_worker_env(settings, values)
+            _write_worker_input(input_path, settings, values)
             process = _start_worker_process(
                 settings,
                 input_path=input_path,
@@ -518,7 +517,7 @@ class WebJobManager:
             )
             self._append_event(job_id, "failed", f"任务失败：{exc}")
         finally:
-            if process is not None and self._is_cancelled(job_id) and process.poll() is None:
+            if process is not None and process.poll() is None:
                 _terminate_process_tree(process.pid, process=process)
             with self.lock:
                 self.running_processes.pop(job_id, None)

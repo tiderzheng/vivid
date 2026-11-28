@@ -193,7 +193,7 @@ def acquire_transcript(
             raise VividError(
                 f"Internal transcription failed and OCR fallback is unavailable for non-video media: {media_path}"
             ) from exc
-        if options.transcription_backend == "auto":
+        if options.transcription_backend in {"auto", "ears4_api"}:
             try:
                 _emit_event(event_callback, "transcription_fallback", "内部转录失败，改走 Ears4 API")
                 ears4_result = Ears4Adapter(options.ears4_api).transcribe(

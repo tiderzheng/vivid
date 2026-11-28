@@ -11,6 +11,11 @@ json_python() {
         printf '%s\n' "${VIVID_STATE_PYTHON}"
         return 0
     fi
+    # Git Bash can expose a python3 WindowsApps alias ahead of the installed Python.
+    if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* || "${OSTYPE:-}" == mingw* ]] && command -v python >/dev/null 2>&1; then
+        command -v python
+        return 0
+    fi
     if command -v python3 >/dev/null 2>&1; then
         command -v python3
         return 0
@@ -46,7 +51,7 @@ read_state_value() {
     local json_py
     if json_py="$(json_python 2>/dev/null)"; then
         "$json_py" - <<'PY' "$source_file" "$key"
-import json, pathlib, sys
+import json, os, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 key = sys.argv[2]
 try:
@@ -56,7 +61,9 @@ except Exception:
 value = payload.get(key)
 if value in (None, ""):
     sys.exit(1)
-print(value)
+if key == "repo_root" and os.name == "nt":
+    value = pathlib.Path(value).as_posix()
+sys.stdout.write(str(value))
 PY
         return $?
     fi
