@@ -9,6 +9,12 @@ from .services.ffmpeg_locator import resolve_ffmpeg_bin
 
 
 def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> RuntimeOptions:
+    summary_api_base = _text_or_none(values.get("summary_api_base"))
+    summary_api_key = _text_or_none(values.get("summary_api_key"))
+    summary_model = _text_or_none(values.get("summary_model"))
+    summary_provider_override = bool(summary_api_base or summary_model)
+    summary_provider_id = _text_or_none(values.get("summary_provider_id"))
+    summary_provider_name = _text_or_none(values.get("summary_provider_name"))
     transcription_extract_audio = settings.transcription_extract_audio
     if _bool_value(values.get("transcription_extract_audio")):
         transcription_extract_audio = True
@@ -66,12 +72,15 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
         transcribe_timeout=_int_or_default(values.get("transcribe_timeout"), settings.transcribe_timeout),
         ocr_timeout=_int_or_default(values.get("ocr_timeout"), settings.ocr_timeout),
         llm_max_chars=_int_or_default(values.get("llm_max_chars"), settings.llm_max_chars),
-        siliconflow_api_key=_text_or_none(values.get("summary_api_key")) or settings.siliconflow_api_key,
+        siliconflow_api_key=(
+            summary_api_key
+            or (None if summary_provider_override else settings.siliconflow_api_key)
+        ),
         dashscope_api_key=settings.dashscope_api_key,
-        siliconflow_base_url=_text_or_none(values.get("summary_api_base")) or settings.siliconflow_base_url,
+        siliconflow_base_url=summary_api_base or settings.siliconflow_base_url,
         dashscope_base_url=settings.dashscope_base_url,
         siliconflow_model=(
-            _text_or_none(values.get("summary_model"))
+            summary_model
             or _text_or_none(values.get("siliconflow_model"))
             or settings.siliconflow_model
         ),
@@ -122,6 +131,9 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
         summary_providers_path=(
             _coerce_path(values.get("summary_providers_path")) or settings.summary_providers_path
         ),
+        summary_provider_override=summary_provider_override,
+        summary_provider_id=summary_provider_id,
+        summary_provider_name=summary_provider_name,
         bili_cookie=bili_cookie,
         sessdata=sessdata,
         calibration_prompt_id=_text_or_none(values.get("calibration_prompt_id")) or settings.calibration_prompt_id,

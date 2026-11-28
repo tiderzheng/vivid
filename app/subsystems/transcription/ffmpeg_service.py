@@ -16,6 +16,8 @@ def ensure_ffmpeg_available(ffmpeg_bin: str) -> None:
         [ffmpeg_bin, "-version"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if result.returncode != 0:
@@ -46,9 +48,68 @@ def extract_audio(
         "1",
         str(output_path),
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if result.returncode != 0:
         stderr = result.stderr.strip().splitlines()
         error_line = stderr[-1] if stderr else "Unknown ffmpeg error."
         raise RuntimeError(f"ffmpeg extraction failed: {error_line}")
     return output_path
+
+
+def split_audio(
+    input_path: Path,
+    output_dir: Path,
+    ffmpeg_bin: str,
+    segment_seconds: int,
+    sample_rate: int = 16000,
+) -> list[Path]:
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for stale_chunk in output_dir.glob("chunk_*.wav"):
+        stale_chunk.unlink()
+    output_pattern = output_dir / "chunk_%05d.wav"
+    command = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(segment_seconds),
+        "-reset_timestamps",
+        "1",
+        str(output_pattern),
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.strip().splitlines()
+        error_line = stderr[-1] if stderr else "Unknown ffmpeg error."
+        raise RuntimeError(f"ffmpeg split failed: {error_line}")
+    chunks = sorted(output_dir.glob("chunk_*.wav"))
+    if not chunks:
+        raise RuntimeError("ffmpeg split failed: no audio chunks were created.")
+    return chunks

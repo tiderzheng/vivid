@@ -8,7 +8,8 @@ from ..models.summary import SummaryResult
 from ..subsystems.summary.models import SummaryProviderConfig
 from ..utils.json_utils import extract_json_block
 from ..utils.logging_utils import log_event, log_exception
-from ..utils.text import sentence_split, trim_for_llm
+from ..utils.openai_compat import chat_completions_url, chat_response_content
+from ..utils.text import sentence_split, trim_for_llm, trim_text
 
 
 class LlmAdapter:
@@ -64,11 +65,8 @@ class LlmAdapter:
         system_prompt = self.summary_system_prompt
         user_prompt = self._render_summary_user_prompt(transcript)
         response = requests.post(
-            base_url,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            chat_completions_url(base_url),
+            headers=_chat_headers(api_key),
             json={
                 "model": model,
                 "messages": [
@@ -76,11 +74,16 @@ class LlmAdapter:
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.2,
+                "stream": True,
             },
             timeout=60,
+            stream=True,
         )
-        response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
+        try:
+            response.raise_for_status()
+            content = _chat_response_content(response, provider_label)
+        finally:
+            _close_response(response)
         parsed = extract_json_block(content)
         title = str(parsed.get("title") or parsed.get("one_line") or "").strip()
         overview = str(parsed.get("overview") or parsed.get("detailed_summary") or parsed.get("detailed") or "").strip()
@@ -133,11 +136,8 @@ class LlmAdapter:
         for provider in self.providers:
             try:
                 response = requests.post(
-                    provider.base_url,
-                    headers={
-                        "Authorization": f"Bearer {provider.api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    chat_completions_url(provider.base_url),
+                    headers=_chat_headers(provider.api_key),
                     json={
                         "model": provider.model,
                         "messages": [
@@ -145,14 +145,16 @@ class LlmAdapter:
                             {"role": "user", "content": user_prompt},
                         ],
                         "temperature": 0.4,
+                        "stream": True,
                     },
                     timeout=360,
+                    stream=True,
                 )
-                response.raise_for_status()
-                text = response.json()["choices"][0]["message"]["content"].strip()
-                if not text:
-                    raise VividError(f"{provider.provider_name} {provider.model} returned empty response.")
-                return text
+                try:
+                    response.raise_for_status()
+                    return _chat_response_content(response, f"{provider.provider_name} {provider.model}")
+                finally:
+                    _close_response(response)
             except Exception as exc:
                 failures.append(f"{provider.provider_name} {provider.model}: {exc}")
                 log_exception(
@@ -165,10 +167,41 @@ class LlmAdapter:
         raise VividError("all providers failed for request_text: " + "; ".join(failures))
 
 
+def _chat_headers(api_key: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _chat_response_content(response: requests.Response, provider_label: str) -> str:
+    try:
+        return chat_response_content(response)
+    except ValueError as exc:
+        detail = str(exc)
+        if detail == "non-JSON response":
+            detail = f"non-JSON response: {_response_snippet(response)}"
+        raise VividError(f"{provider_label} returned {detail}") from exc
+
+
+def _response_snippet(response: requests.Response) -> str:
+    status = getattr(response, "status_code", None)
+    prefix = f"HTTP {status}: " if status is not None else ""
+    text = str(getattr(response, "text", "") or "").strip()
+    return prefix + (text[:300] if text else "empty response")
+
+
+def _close_response(response: requests.Response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
+
+
 def fallback_summary(transcript: str) -> SummaryResult:
     sentences = sentence_split(transcript)
     paragraphs = [part.strip() for part in transcript.split("\n\n") if part.strip()]
-    title = sentences[0] if sentences else (transcript[:80].strip() or "未能生成标题。")
+    title_source = sentences[0] if sentences else transcript.strip()
+    title = trim_text(title_source, 80) or "未能生成标题。"
     overview = " ".join(sentences[:4]).strip() if sentences else (paragraphs[0] if paragraphs else transcript[:300].strip())
     core_points: list[str] = []
     for item in sentences[:8]:

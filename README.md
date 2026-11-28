@@ -96,14 +96,15 @@
   - 没有可用字幕或字幕接口失败时下载媒体，再走 Whisper / OCR
   - 使用内嵌的下载器（位于 `tools/bilibili/`）
 - **Douyin**
-  - 使用内嵌的下载器（位于 `tools/douyin/`）下载视频
+  - 用 Playwright 驱动本机 Chrome / Edge 打开视频页，过完 `__ac_signature` 校验后取详情接口
+  - 直接从 `play_addr` 下载无水印 MP4；视频页不再内置 SSR 视频信息，`tools/douyin/` 下的 Node helper 仅作为兜底
 - **其他站点**
   - 使用 `yt_dlp` 作为通用兜底下载器
 
 也就是说，当前下载链路的口径是：
 
 - `Bilibili -> tools/bilibili/bili23_agent_cli.py`（已内嵌）
-- `Douyin -> tools/douyin/douyin.js`（已内嵌）
+- `Douyin -> Playwright + 本机 Chrome/Edge -> aweme/detail 接口`（`tools/douyin/douyin.js` 兜底）
 - `Generic -> yt_dlp`（pip安装）
 
 ### 3. 文本获取
@@ -211,9 +212,10 @@ prompt 模板默认占位符：`{transcript}`
 **必需**：
 - Python 3.10+
 - ffmpeg
+- 下载抖音时：本机已安装 Chrome 或 Edge（Playwright 随 `requirements.txt` 安装，无需再下载浏览器内核）
 
 **可选**：
-- Node.js（仅下载抖音视频时需要）
+- Node.js（仅 `tools/douyin/douyin.js` 兜底 helper 需要）
 
 **注意**：Bilibili和Douyin下载器已内嵌到 `tools/` 目录，无需额外安装。
 
@@ -472,8 +474,8 @@ OCR 默认也由 **瞬知** 自己配置。
   - 内嵌路径：`tools/bilibili/bili23_agent_cli.py`
   - 来源项目：`bili-downloader-agent`（已内嵌）
 - `Douyin`
-  - 内嵌路径：`tools/douyin/douyin.js`
-  - 来源项目：`douyin-download`（已内嵌）
+  - 主路径：Playwright + 本机 Chrome/Edge（取 `aweme/detail` 详情，再从 `play_addr` 下载）
+  - 兜底路径：`tools/douyin/douyin.js`（来源项目 `douyin-download`，已内嵌）与 `yt_dlp`
 - `其他站点`
   - 使用 `yt_dlp`（通过pip安装）
 
@@ -482,7 +484,14 @@ OCR 默认也由 **瞬知** 自己配置。
 - `VIVID_BILI_SCRIPT` - 自定义Bilibili下载器路径
 - `VIVID_BILI_COOKIE` - Bilibili 完整 Cookie（推荐，登录态优先）
 - `BILI_SESSDATA` - 兼容旧配置的 SESSDATA 回退值
-- `VIVID_DOUYIN_SCRIPT` - 自定义Douyin下载器路径
+- `VIVID_DOUYIN_BROWSER` - 抖音浏览器：`auto`（默认，Chrome 优先、其次 Edge）、`chrome`、`edge`、浏览器可执行文件绝对路径，或 `off` 禁用
+- `VIVID_DOUYIN_BROWSER_HEADLESS` - 默认 `1` 无头运行；被风控时设为 `0` 用带窗口模式
+- `VIVID_DOUYIN_BROWSER_TIMEOUT` - 单次取详情的超时秒数，默认 `90`
+- `VIVID_DOUYIN_SCRIPT` - 自定义Douyin helper 路径（兜底用）
+- `VIVID_DOUYIN_COOKIES_FROM_BROWSER` - 抖音下载失败时，显式允许 yt-dlp 读取指定浏览器的 Cookie（例如 `edge`）；默认不读取用户浏览器配置
+- `VIVID_DOUYIN_COOKIE_FILE` - 手动登录获取的抖音 Cookie 文件路径，默认是 `configs/secrets/douyin_cookie.json`
+
+抖音视频页现在不再内置 SSR 视频信息，所以下载走「真实浏览器会话」：Playwright 用独立临时配置启动本机 Chrome/Edge，页面自己过完签名校验后，Vivid 在页面内调用 `aweme/v1/web/aweme/detail/` 拿到标题和 `play_addr`，再直连 CDN 下载无水印 MP4。这个过程不会读取或覆盖用户自己的浏览器配置，也不需要登录。helper 与 yt-dlp 只在浏览器路径不可用时才尝试：先使用已保存的登录 Cookie，没有登录 Cookie 时用临时匿名会话。只有受登录态限制的视频才需要执行一次 `python -m app.control_cli douyin-auth`：程序会打开独立浏览器窗口，登录成功后回到终端按回车保存 Cookie。
 
 Bilibili 登录态可以通过 Web UI 的“扫码登录 Bilibili”面板维护，也可以走控制命令：
 
@@ -566,9 +575,11 @@ Bilibili 登录态可以通过 Web UI 的“扫码登录 Bilibili”面板维护
 因为内部 `faster-whisper` 转录依赖 `ctranslate2` 运行 Whisper 模型。
 如果切换到 `paraformer-zh`，会使用 `funasr` 和 `modelscope` 下载并运行中文 Paraformer 模型。
 
-### 为什么会出现 `Node.js`
+### 为什么会出现 `Node.js` / `Playwright`
 
-因为 `Douyin` 下载器（`tools/douyin/douyin.js`）是 `Node.js` 脚本。该下载器已内嵌，但你仍需安装Node.js运行时。
+抖音的主路径现在是 `Playwright` + 本机 `Chrome`/`Edge`：页面自己过完签名校验后，Vivid 在页面内调用详情接口取标题和播放地址。`Playwright` 已在 `requirements.txt` 里，`pip install -r requirements.txt` 会一并装上，且不需要额外下载浏览器内核（直接用系统里的 Chrome 或 Edge）。
+
+`Node.js` 只服务于内嵌的 `tools/douyin/douyin.js` 兜底路径；没有 Node.js 时抖音下载依然可用，只有这条旧 helper 路径不可用。
 
 ### 为什么还会看到 `bili-downloader-agent`
 

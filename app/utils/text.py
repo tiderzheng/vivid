@@ -21,6 +21,11 @@ def trim_for_llm(text: str, max_chars: int) -> str:
 
 def clean_transcript(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Some Chinese ASR models return one Han character per token and join every
+    # token with a space.  Keep normal word boundaries, but collapse spaces that
+    # only separate adjacent Han characters so transcripts and fallback titles
+    # remain readable.
+    text = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 

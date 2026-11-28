@@ -140,6 +140,61 @@ def test_runtime_factory_maps_summary_openai_to_shared_llm_provider(tmp_path):
     assert options.siliconflow_model == "demo-summary-model"
 
 
+def test_runtime_factory_keeps_summary_provider_identity(tmp_path):
+    settings = _build_settings(tmp_path)
+
+    options = build_runtime_options(
+        settings,
+        {
+            "source": "https://example.com/video",
+            "summary_provider_id": "openai",
+            "summary_provider_name": "OpenAI",
+            "summary_api_base": "https://api.openai.com/v1/chat/completions",
+            "summary_api_key": "sk-openai",
+            "summary_model": "gpt-demo",
+        },
+    )
+
+    assert options.summary_provider_id == "openai"
+    assert options.summary_provider_name == "OpenAI"
+    assert options.summary_provider_override is True
+    assert options.summary_provider_override is True
+
+
+def test_runtime_factory_summary_override_does_not_leak_settings_key(tmp_path):
+    settings = _build_settings(tmp_path)
+    settings.siliconflow_api_key = "sk-settings"
+
+    options = build_runtime_options(
+        settings,
+        {
+            "source": "https://example.com/video",
+            "summary_api_base": "https://custom.example.com/v1/chat/completions",
+            "summary_model": "custom-model",
+        },
+    )
+
+    assert options.summary_provider_override is True
+    assert options.siliconflow_api_key is None
+
+
+def test_runtime_factory_key_only_summary_value_keeps_configured_provider(tmp_path):
+    settings = _build_settings(tmp_path)
+    settings.siliconflow_model = None
+
+    options = build_runtime_options(
+        settings,
+        {
+            "source": "https://example.com/video",
+            "summary_api_key": "sk-summary",
+        },
+    )
+
+    assert options.summary_provider_override is False
+    assert options.siliconflow_api_key == "sk-summary"
+    assert options.siliconflow_model is None
+
+
 def test_runtime_factory_defaults_whisper_root_to_data_models(tmp_path):
     settings = _build_settings(tmp_path)
 

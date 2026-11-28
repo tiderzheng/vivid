@@ -143,3 +143,11 @@ def test_process_exists_preserves_lock_when_posix_process_access_is_denied(monke
     monkeypatch.setattr(quickread_lock, "os", SimpleNamespace(name="posix", kill=deny_kill))
 
     assert _process_exists(12345)
+
+
+def test_process_exists_probes_without_signalling_the_console_group():
+    # os.kill(pid, 0) is not a liveness probe on Windows: signal 0 is CTRL_C_EVENT,
+    # which broadcasts Ctrl+C to that console process group.
+    assert _process_exists(os.getpid()) is True
+    assert _process_exists(99999999) is False
+    assert _process_exists(0) is False

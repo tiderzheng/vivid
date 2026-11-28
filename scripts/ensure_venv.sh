@@ -59,6 +59,13 @@ show_torch_install_choice_and_exit() {
 }
 
 if VENV_PYTHON="$(detect_venv_python)"; then
+    if ! "${VENV_PYTHON}" -c "from importlib.metadata import version; from websockets.sync.client import connect; assert tuple(map(int, version('yt-dlp').split('.'))) >= (2026, 8, 19)" >/dev/null 2>&1; then
+        echo -e "${YELLOW}Updating Douyin download runtime...${NC}" >&2
+        if ! "${VENV_PYTHON}" -m pip install "yt-dlp>=2026.8.19" "websockets>=15,<16"; then
+            echo -e "${RED}Failed to update the Douyin download runtime.${NC}" >&2
+            exit 1
+        fi
+    fi
     printf '%s\n' "${VENV_PYTHON}"
     exit 0
 fi

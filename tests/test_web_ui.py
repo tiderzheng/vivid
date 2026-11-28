@@ -7,6 +7,7 @@ import sys
 import time
 from types import SimpleNamespace
 from pathlib import Path
+from threading import Lock
 from zipfile import ZipFile
 
 import pytest
@@ -109,6 +110,13 @@ def test_web_index_renders(tmp_path, monkeypatch):
     assert "Vivid Web UI" in response.text
     assert "Whisper 模型" in response.text
     assert "历史任务" in response.text
+    assert 'id="history-page-size"' in response.text
+    assert "10 条" in response.text
+    assert "20 条" in response.text
+    assert "50 条" in response.text
+    assert "100 条" in response.text
+    assert 'id="history-prev-page"' in response.text
+    assert 'id="history-next-page"' in response.text
     assert "批量 URL" in response.text
     assert 'name="bili_cookie"' in response.text
     assert 'name="sessdata"' in response.text
@@ -265,6 +273,540 @@ def test_web_default_summary_openai_can_be_saved(tmp_path, monkeypatch):
     assert defaults["summary_model"] == "demo-summary-model"
 
 
+def test_web_summary_provider_management_selects_real_provider(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+
+    save_response = client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A",
+            "base_url": "https://provider-a.example.com/v1/chat/completions",
+            "api_key": "sk-provider-a",
+            "model": "model-a",
+            "select": "true",
+        },
+    )
+
+    assert save_response.status_code == 200
+    payload = save_response.json()
+    assert payload["ok"] is True
+    assert payload["selected_id"] == "provider-a"
+    assert payload["items"][0]["id"] == "provider-a"
+    assert payload["items"][0]["has_api_key"] is True
+    assert "api_key" not in payload["items"][0]
+
+    bootstrap_response = client.get("/api/bootstrap")
+    assert bootstrap_response.status_code == 200
+    bootstrap_payload = bootstrap_response.json()
+    assert bootstrap_payload["defaults"]["summary_provider_id"] == "provider-a"
+    assert bootstrap_payload["defaults"]["summary_api_base"] == "https://provider-a.example.com/v1/chat/completions"
+    assert bootstrap_payload["defaults"]["summary_api_key"] == "sk-provider-a"
+    assert bootstrap_payload["defaults"]["summary_model"] == "model-a"
+    assert bootstrap_payload["options"]["summary_providers"]["selected_id"] == "provider-a"
+
+
+def test_web_summary_provider_save_keeps_existing_key_when_input_is_blank(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+
+    create_response = client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A",
+            "base_url": "https://provider-a.example.com/v1/chat/completions",
+            "api_key": "sk-provider-a",
+            "model": "model-a",
+            "select": "true",
+        },
+    )
+    assert create_response.status_code == 200
+
+    update_response = client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A Updated",
+            "base_url": "https://provider-a.example.com/v2/chat/completions",
+            "api_key": "",
+            "model": "model-b",
+            "select": "true",
+        },
+    )
+
+    assert update_response.status_code == 200
+    payload = update_response.json()
+    assert payload["items"][0]["has_api_key"] is True
+    assert "api_key" not in payload["items"][0]
+
+    bootstrap_response = client.get("/api/bootstrap")
+    assert bootstrap_response.status_code == 200
+    defaults = bootstrap_response.json()["defaults"]
+    assert defaults["summary_provider_id"] == "provider-a"
+    assert defaults["summary_provider_name"] == "Provider A Updated"
+    assert defaults["summary_api_base"] == "https://provider-a.example.com/v2/chat/completions"
+    assert defaults["summary_api_key"] == "sk-provider-a"
+    assert defaults["summary_model"] == "model-b"
+
+    preferences = json.loads((settings.repo_root / "configs" / "web_ui" / "preferences.json").read_text(encoding="utf-8"))
+    saved_provider = next(item for item in preferences["summary_providers"] if item["id"] == "provider-a")
+    assert saved_provider["api_key"] == "sk-provider-a"
+
+
+def test_web_job_uses_selected_managed_summary_provider(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+    client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A",
+            "base_url": "https://provider-a.example.com/v1/chat/completions",
+            "api_key": "sk-provider-a",
+            "model": "model-a",
+            "select": "true",
+        },
+    )
+    captured_options = []
+
+    def fake_run(options):
+        captured_options.append(options)
+        workdir = settings.data_dir / "managed-summary-provider"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="local", title="managed-summary-provider"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method="Internal Whisper base"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+
+    create_response = client.post("/api/jobs", data={"source_url": "https://example.com/demo"})
+
+    assert create_response.status_code == 200
+    job_id = create_response.json()["job"]["job_id"]
+    completed_job = None
+    for _ in range(40):
+        response = client.get(f"/api/jobs/{job_id}")
+        completed_job = response.json()["job"]
+        if completed_job["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert completed_job is not None
+    assert completed_job["request"]["summary_provider_id"] == "provider-a"
+    assert completed_job["request"]["summary_provider_name"] == "Provider A"
+    assert completed_job["request"]["summary_api_base"] == "https://provider-a.example.com/v1/chat/completions"
+    assert completed_job["request"]["summary_model"] == "model-a"
+    assert "summary_api_key" not in completed_job["request"]
+    assert captured_options[0].summary_provider_id == "provider-a"
+    assert captured_options[0].summary_provider_name == "Provider A"
+    assert captured_options[0].siliconflow_base_url == "https://provider-a.example.com/v1/chat/completions"
+    assert captured_options[0].siliconflow_model == "model-a"
+    assert captured_options[0].siliconflow_api_key == "sk-provider-a"
+
+
+def test_web_job_changed_summary_provider_fields_override_selected_provider_id(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+    client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A",
+            "base_url": "https://provider-a.example.com/v1/chat/completions",
+            "api_key": "sk-provider-a",
+            "model": "model-a",
+            "select": "true",
+        },
+    )
+    captured_options = []
+
+    def fake_run(options):
+        captured_options.append(options)
+        workdir = settings.data_dir / "changed-selected-summary-provider"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="local", title="changed-selected-summary-provider"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method="Internal Whisper base"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+
+    create_response = client.post(
+        "/api/jobs",
+        data={
+            "source_url": "https://example.com/demo",
+            "summary_provider_id": "provider-a",
+            "summary_provider_name": "Provider A",
+            "summary_provider_changed": "true",
+            "summary_api_base": "https://changed.example.com/v1/chat/completions",
+            "summary_api_key": "",
+            "summary_model": "changed-model",
+        },
+    )
+
+    assert create_response.status_code == 200
+    job_id = create_response.json()["job"]["job_id"]
+    completed_job = None
+    for _ in range(40):
+        response = client.get(f"/api/jobs/{job_id}")
+        completed_job = response.json()["job"]
+        if completed_job["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert completed_job is not None
+    assert "summary_provider_id" not in completed_job["request"]
+    assert completed_job["request"]["summary_api_base"] == "https://changed.example.com/v1/chat/completions"
+    assert completed_job["request"]["summary_model"] == "changed-model"
+    assert captured_options
+    assert captured_options[0].summary_provider_id is None
+    assert captured_options[0].siliconflow_base_url == "https://changed.example.com/v1/chat/completions"
+    assert captured_options[0].siliconflow_model == "changed-model"
+    assert captured_options[0].siliconflow_api_key == "sk-provider-a"
+
+
+def test_web_diagnose_summary_provider_uses_selected_provider_id(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+    client.post(
+        "/api/preferences/summary-providers",
+        data={
+            "provider_id": "provider-a",
+            "name": "Provider A",
+            "base_url": "https://provider-a.example.com/v1/chat/completions",
+            "api_key": "sk-provider-a",
+            "model": "model-a",
+            "select": "true",
+        },
+    )
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        captured["stream"] = stream
+        return FakeResponse()
+
+    monkeypatch.setattr("app.web.requests.post", fake_post)
+
+    response = client.post("/api/diagnostics/summary-openai", data={"summary_provider_id": "provider-a"})
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert captured["url"] == "https://provider-a.example.com/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer sk-provider-a"
+    assert captured["json"]["model"] == "model-a"
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
+
+
+def test_web_job_uses_saved_summary_provider_over_stale_form_values(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+
+    save_response = client.post(
+        "/api/preferences/summary-openai",
+        data={
+            "summary_api_base": "https://api.siliconflow.cn/v1/chat/completions",
+            "summary_api_key": "sk-saved",
+            "summary_model": "deepseek-ai/DeepSeek-V4-Flash",
+        },
+    )
+    assert save_response.status_code == 200
+
+    captured_options = []
+
+    def fake_run(options):
+        captured_options.append(options)
+        workdir = settings.data_dir / "saved-summary-provider"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="local", title="summary-provider"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method="Internal Whisper base"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+
+    create_response = client.post(
+        "/api/jobs",
+        data={
+            "source_url": "https://example.com/demo",
+            "summary_api_base": "http://43.153.116.168:8080",
+            "summary_api_key": "sk-stale",
+            "summary_model": "gpt-5.4-mini",
+        },
+    )
+
+    assert create_response.status_code == 200
+    job_id = create_response.json()["job"]["job_id"]
+    completed_job = None
+    for _ in range(40):
+        response = client.get(f"/api/jobs/{job_id}")
+        completed_job = response.json()["job"]
+        if completed_job["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert completed_job is not None
+    assert completed_job["request"]["summary_api_base"] == "https://api.siliconflow.cn/v1/chat/completions"
+    assert completed_job["request"]["summary_model"] == "deepseek-ai/DeepSeek-V4-Flash"
+    assert "summary_api_key" not in completed_job["request"]
+    assert captured_options
+    assert captured_options[0].siliconflow_base_url == "https://api.siliconflow.cn/v1/chat/completions"
+    assert captured_options[0].siliconflow_model == "deepseek-ai/DeepSeek-V4-Flash"
+    assert captured_options[0].siliconflow_api_key == "sk-saved"
+
+
+def test_web_job_without_changed_summary_provider_uses_provider_store_key(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    captured_options = []
+
+    def fake_run(options):
+        captured_options.append(options)
+        workdir = settings.data_dir / "store-summary-provider"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="local", title="store-summary-provider"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method="Internal Whisper base"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+    client = TestClient(app)
+
+    create_response = client.post(
+        "/api/jobs",
+        data={
+            "source_url": "https://example.com/demo",
+            "summary_api_base": "https://summary.example.com/v1/chat/completions",
+            "summary_model": "summary-model",
+        },
+    )
+
+    assert create_response.status_code == 200
+    job_id = create_response.json()["job"]["job_id"]
+    completed_job = None
+    for _ in range(40):
+        response = client.get(f"/api/jobs/{job_id}")
+        completed_job = response.json()["job"]
+        if completed_job["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert completed_job is not None
+    assert "summary_api_base" not in completed_job["request"]
+    assert captured_options
+    assert captured_options[0].summary_provider_override is False
+    assert captured_options[0].siliconflow_api_key is None
+
+
+def test_web_job_uses_changed_summary_provider_over_saved_default(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+
+    save_response = client.post(
+        "/api/preferences/summary-openai",
+        data={
+            "summary_api_base": "https://saved.example.com/v1/chat/completions",
+            "summary_api_key": "sk-saved",
+            "summary_model": "saved-model",
+        },
+    )
+    assert save_response.status_code == 200
+
+    captured_options = []
+
+    def fake_run(options):
+        captured_options.append(options)
+        workdir = settings.data_dir / "changed-summary-provider"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="local", title="changed-summary-provider"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method="Internal Whisper base"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+
+    create_response = client.post(
+        "/api/jobs",
+        data={
+            "source_url": "https://example.com/demo",
+            "summary_provider_changed": "true",
+            "summary_api_base": "https://changed.example.com/v1/chat/completions",
+            "summary_api_key": "sk-changed",
+            "summary_model": "changed-model",
+        },
+    )
+
+    assert create_response.status_code == 200
+    job_id = create_response.json()["job"]["job_id"]
+    completed_job = None
+    for _ in range(40):
+        response = client.get(f"/api/jobs/{job_id}")
+        completed_job = response.json()["job"]
+        if completed_job["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert completed_job is not None
+    assert completed_job["request"]["summary_api_base"] == "https://changed.example.com/v1/chat/completions"
+    assert completed_job["request"]["summary_model"] == "changed-model"
+    assert captured_options[0].siliconflow_base_url == "https://changed.example.com/v1/chat/completions"
+    assert captured_options[0].siliconflow_model == "changed-model"
+    assert captured_options[0].siliconflow_api_key == "sk-changed"
+
+
+def test_web_form_storage_excludes_ai_connection_fields(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    client = TestClient(app)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert '"summary_api_base"' in response.text
+    assert '"summary_api_key"' in response.text
+    assert '"summary_model"' in response.text
+    assert '"summary_provider_changed"' in response.text
+    assert '"vision_api_base"' in response.text
+    assert '"vision_api_key"' in response.text
+    assert 'storageIgnoredFields.has(element.name)' in response.text
+    assert 'const storageIgnoredFields = new Set' in response.text
+    assert 'const sensitiveFields = new Set(["bili_cookie", "sessdata", "summary_api_key"])' not in response.text
+
+
 def test_web_diagnose_vision_openai_posts_current_config(tmp_path, monkeypatch):
     settings = _build_settings(tmp_path)
     _write_config_files(settings)
@@ -278,11 +820,12 @@ def test_web_diagnose_vision_openai_posts_current_config(tmp_path, monkeypatch):
         def json(self):
             return {"choices": [{"message": {"content": "OK"}}]}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
+        captured["stream"] = stream
         return FakeResponse()
 
     monkeypatch.setattr("app.web.requests.post", fake_post)
@@ -306,6 +849,8 @@ def test_web_diagnose_vision_openai_posts_current_config(tmp_path, monkeypatch):
     assert captured["headers"]["Authorization"] == "Bearer sk-vision"
     assert captured["json"]["model"] == "vision-model"
     assert captured["json"]["messages"][0]["content"][1]["type"] == "image_url"
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
     assert captured["timeout"] == 7
 
 
@@ -342,11 +887,12 @@ def test_web_diagnose_vision_openai_uses_selected_config_env_key(tmp_path, monke
         def json(self):
             return {"choices": [{"message": {"content": "OK"}}]}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
+        captured["stream"] = stream
         return FakeResponse()
 
     monkeypatch.setattr("app.web.requests.post", fake_post)
@@ -359,6 +905,8 @@ def test_web_diagnose_vision_openai_uses_selected_config_env_key(tmp_path, monke
     assert captured["url"] == "https://vision-env.example.com/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer sk-from-env"
     assert captured["json"]["model"] == "vision-env-model"
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
 
 
 def test_web_diagnose_summary_openai_posts_current_config(tmp_path, monkeypatch):
@@ -374,11 +922,12 @@ def test_web_diagnose_summary_openai_posts_current_config(tmp_path, monkeypatch)
         def json(self):
             return {"choices": [{"message": {"content": "OK"}}]}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
+        captured["stream"] = stream
         return FakeResponse()
 
     monkeypatch.setattr("app.web.requests.post", fake_post)
@@ -400,7 +949,43 @@ def test_web_diagnose_summary_openai_posts_current_config(tmp_path, monkeypatch)
     assert captured["headers"]["Authorization"] == "Bearer sk-summary"
     assert captured["json"]["model"] == "summary-model"
     assert captured["json"]["messages"][1]["content"] == "Reply with OK only."
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
     assert captured["timeout"] == 20
+
+
+def test_web_diagnose_summary_openai_expands_root_base_url(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+        captured["url"] = url
+        return FakeResponse()
+
+    monkeypatch.setattr("app.web.requests.post", fake_post)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/diagnostics/summary-openai",
+        data={
+            "summary_api_base": "http://127.0.0.1:8080",
+            "summary_api_key": "sk-summary",
+            "summary_model": "summary-model",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert captured["url"] == "http://127.0.0.1:8080/v1/chat/completions"
 
 
 def test_web_diagnose_summary_openai_uses_provider_env_key(tmp_path, monkeypatch):
@@ -435,11 +1020,12 @@ def test_web_diagnose_summary_openai_uses_provider_env_key(tmp_path, monkeypatch
         def json(self):
             return {"choices": [{"message": {"content": "OK"}}]}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
+        captured["stream"] = stream
         return FakeResponse()
 
     monkeypatch.setattr("app.web.requests.post", fake_post)
@@ -452,6 +1038,121 @@ def test_web_diagnose_summary_openai_uses_provider_env_key(tmp_path, monkeypatch
     assert captured["url"] == "https://summary-env.example.com/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer sk-summary-env"
     assert captured["json"]["model"] == "summary-env-model"
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
+
+
+def test_web_diagnose_summary_openai_uses_saved_default_without_form_values(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        captured["stream"] = stream
+        return FakeResponse()
+
+    monkeypatch.setattr("app.web.requests.post", fake_post)
+    client = TestClient(app)
+
+    save_response = client.post(
+        "/api/preferences/summary-openai",
+        data={
+            "summary_api_base": "https://saved-summary.example.com/v1/chat/completions",
+            "summary_api_key": "sk-saved-summary",
+            "summary_model": "saved-summary-model",
+        },
+    )
+    assert save_response.status_code == 200
+
+    response = client.post("/api/diagnostics/summary-openai", data={})
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert captured["url"] == "https://saved-summary.example.com/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer sk-saved-summary"
+    assert captured["json"]["model"] == "saved-summary-model"
+    assert captured["json"]["stream"] is True
+    assert captured["stream"] is True
+
+
+def test_web_diagnose_summary_openai_retries_non_stream_after_empty_stream(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    calls = []
+
+    class EmptyStreamResponse:
+        status_code = 200
+        text = ""
+        closed = False
+
+        def iter_lines(self, decode_unicode=False):
+            del decode_unicode
+            return iter(())
+
+        def json(self):
+            raise ValueError("stream body already consumed")
+
+        def close(self):
+            self.closed = True
+
+    class JsonResponse:
+        status_code = 200
+        text = ""
+        closed = False
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+        def close(self):
+            self.closed = True
+
+    responses = [EmptyStreamResponse(), JsonResponse()]
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+        calls.append(
+            {
+                "url": url,
+                "headers": headers,
+                "json": json,
+                "timeout": timeout,
+                "stream": stream,
+            }
+        )
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr("app.web.requests.post", fake_post)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/diagnostics/summary-openai",
+        data={
+            "summary_api_base": "https://summary.example.com/v1/chat/completions",
+            "summary_api_key": "sk-summary",
+            "summary_model": "summary-model",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert len(calls) == 2
+    assert calls[0]["stream"] is True
+    assert calls[0]["json"]["stream"] is True
+    assert calls[1]["stream"] is False
+    assert "stream" not in calls[1]["json"]
+    assert responses[0].closed is True
+    assert responses[1].closed is True
 
 
 def test_web_diagnose_summary_openai_reports_http_error(tmp_path, monkeypatch):
@@ -1144,6 +1845,67 @@ def test_web_jobs_flow_works(tmp_path, monkeypatch):
     assert any(item["job_id"] == job_id for item in jobs)
 
 
+def test_web_jobs_list_supports_pagination_and_fuzzy_query(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+    manager = WebJobManager(settings.data_dir / "web_ui" / "jobs.json")
+    for index in range(25):
+        status = "completed" if index % 2 == 0 else "failed"
+        title = "needle title" if index == 7 else f"title {index:02d}"
+        source = "https://example.com/special-source" if index == 12 else f"https://example.com/{index:02d}"
+        job_id = f"job-{index:02d}"
+        manager.records[job_id] = WebJobRecord(
+            job_id=job_id,
+            status=status,
+            stage=status,
+            progress=100,
+            message=f"message {index}",
+            created_at=f"2026-05-09T00:{index:02d}:00",
+            updated_at=f"2026-05-09T00:{index:02d}:30",
+            source=source,
+            request={"source": source, "project_name": title},
+            project_name=title,
+            title=title,
+        )
+        manager.order.append(job_id)
+    monkeypatch.setattr("app.web.get_job_manager", lambda _settings: manager)
+    client = TestClient(app)
+
+    first_page = client.get("/api/jobs", params={"page": 1, "page_size": 10})
+
+    assert first_page.status_code == 200
+    first_payload = first_page.json()
+    assert len(first_payload["jobs"]) == 10
+    assert first_payload["jobs"][0]["job_id"] == "job-24"
+    assert first_payload["pagination"] == {
+        "page": 1,
+        "page_size": 10,
+        "total": 25,
+        "total_pages": 3,
+        "has_prev": False,
+        "has_next": True,
+        "query": "",
+    }
+    assert first_payload["stats"]["completed"] == 13
+    assert first_payload["stats"]["failed"] == 12
+
+    third_page = client.get("/api/jobs", params={"page": 3, "page_size": 10})
+    assert third_page.status_code == 200
+    assert [job["job_id"] for job in third_page.json()["jobs"]] == ["job-04", "job-03", "job-02", "job-01", "job-00"]
+    assert third_page.json()["pagination"]["has_next"] is False
+
+    title_query = client.get("/api/jobs", params={"page": 1, "page_size": 10, "q": "needle"})
+    assert title_query.status_code == 200
+    title_payload = title_query.json()
+    assert title_payload["pagination"]["total"] == 1
+    assert title_payload["jobs"][0]["job_id"] == "job-07"
+
+    source_query = client.get("/api/jobs", params={"page": 1, "page_size": 10, "q": "SPECIAL-SOURCE"})
+    assert source_query.status_code == 200
+    assert source_query.json()["jobs"][0]["job_id"] == "job-12"
+
+
 def test_web_job_retry_delete_and_open_folder(tmp_path, monkeypatch):
     settings = _build_settings(tmp_path)
     _write_config_files(settings)
@@ -1420,16 +2182,18 @@ def test_web_job_delete_ignores_event_media_path_outside_workdir(tmp_path, monke
     assert not settings.data_dir.joinpath("event-source-result").exists()
 
 
-def test_web_job_retry_preserves_summary_api_key_without_exposing_it(tmp_path, monkeypatch):
+def test_web_job_retry_uses_current_saved_summary_provider_without_exposing_keys(tmp_path, monkeypatch):
     settings = _build_settings(tmp_path)
     _write_config_files(settings)
     monkeypatch.setattr("app.web.load_settings", lambda: settings)
 
-    captured_keys = []
+    captured_configs = []
 
     def fake_run(options):
-        captured_keys.append(options.siliconflow_api_key)
-        workdir = settings.data_dir / f"summary-key-{len(captured_keys)}"
+        captured_configs.append(
+            (options.siliconflow_base_url, options.siliconflow_model, options.siliconflow_api_key)
+        )
+        workdir = settings.data_dir / f"summary-key-{len(captured_configs)}"
         artifacts_dir = workdir / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         bundle = ArtifactBundle(
@@ -1485,6 +2249,16 @@ def test_web_job_retry_preserves_summary_api_key_without_exposing_it(tmp_path, m
     history_text = (settings.data_dir / "web_ui" / "jobs.json").read_text(encoding="utf-8")
     assert "sk-summary" not in history_text
 
+    save_response = client.post(
+        "/api/preferences/summary-openai",
+        data={
+            "summary_api_base": "https://current-default.example.com/v1/chat/completions",
+            "summary_api_key": "sk-current-default",
+            "summary_model": "current-default-model",
+        },
+    )
+    assert save_response.status_code == 200
+
     retry_response = client.post(f"/api/jobs/{first_job_id}/retry")
     assert retry_response.status_code == 200
     second_job_id = retry_response.json()["job"]["job_id"]
@@ -1499,7 +2273,12 @@ def test_web_job_retry_preserves_summary_api_key_without_exposing_it(tmp_path, m
     assert second_job is not None
     assert second_job["status"] == "completed"
     assert "summary_api_key" not in second_job["request"]
-    assert captured_keys == ["sk-summary", "sk-summary"]
+    assert second_job["request"]["summary_api_base"] == "https://current-default.example.com/v1/chat/completions"
+    assert second_job["request"]["summary_model"] == "current-default-model"
+    assert captured_configs == [
+        ("https://llm.example.com/v1/chat/completions", "demo-summary-model", "sk-summary"),
+        ("https://current-default.example.com/v1/chat/completions", "current-default-model", "sk-current-default"),
+    ]
 
 
 def test_build_open_folder_command_cross_platform(monkeypatch, tmp_path):
@@ -1724,6 +2503,22 @@ def test_web_worker_input_does_not_persist_credentials(tmp_path, monkeypatch):
     assert env["VIVID_WORKER_VISION_API_KEY"] == "sk-vision"
     assert env["VIVID_WORKER_BILI_COOKIE"] == "SESSDATA=secret"
     assert env["VIVID_WORKER_SESSDATA"] == "sess-secret"
+
+
+def test_web_worker_env_does_not_reuse_settings_summary_key_for_override(tmp_path):
+    settings = _build_settings(tmp_path)
+    settings.siliconflow_api_key = "settings-summary"
+    values = {
+        "source": "https://example.com/demo",
+        "summary_api_base": "https://changed.example.com/v1/chat/completions",
+        "summary_model": "changed-model",
+    }
+
+    from app import web
+
+    env = web._build_worker_env(settings, values)
+
+    assert "VIVID_WORKER_SUMMARY_API_KEY" not in env
 
 
 def test_web_job_load_marks_running_jobs_interrupted(tmp_path, monkeypatch):
@@ -1971,6 +2766,95 @@ def test_web_batch_urls_create_multiple_jobs(tmp_path, monkeypatch):
     assert all(item[1] == "small" for item in calls)
 
 
+def test_web_batch_urls_run_serially_with_multiple_workers(tmp_path, monkeypatch):
+    settings = _build_settings(tmp_path)
+    settings.web_max_workers = 3
+    _write_config_files(settings)
+    monkeypatch.setattr("app.web.load_settings", lambda: settings)
+
+    lock = Lock()
+    active = {"count": 0, "max": 0}
+    started: list[str] = []
+    finished: list[str] = []
+
+    def fake_run(options):
+        with lock:
+            active["count"] += 1
+            active["max"] = max(active["max"], active["count"])
+            started.append(options.source)
+        time.sleep(0.05)
+        with lock:
+            finished.append(options.source)
+            index = len(finished)
+            active["count"] -= 1
+        workdir = settings.data_dir / f"serial-batch-{index}"
+        artifacts_dir = workdir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        bundle = ArtifactBundle(
+            workdir=workdir,
+            artifacts_dir=artifacts_dir,
+            quickread_markdown=artifacts_dir / "quickread.md",
+            transcript_text=artifacts_dir / "transcript.txt",
+            summary_markdown=artifacts_dir / "summary.md",
+            summary_json=artifacts_dir / "summary.json",
+            metadata_json=artifacts_dir / "metadata.json",
+        )
+        for path in [
+            bundle.quickread_markdown,
+            bundle.transcript_text,
+            bundle.summary_markdown,
+            bundle.summary_json,
+            bundle.metadata_json,
+        ]:
+            path.write_text("ok", encoding="utf-8")
+        return OrchestratorResult(
+            source=SourceInfo(raw_source=options.source, platform="douyin", title=f"serial-{index}"),
+            transcript=TranscriptResult(text="逐字稿", acquisition_method=f"Internal Whisper {options.whisper_model}"),
+            summary=SummaryResult(one_line="一句话", detailed="详细", key_points=["a"], provider="test"),
+            artifacts=bundle,
+            rendered="rendered",
+        )
+
+    monkeypatch.setattr("app.web.run_quickread", fake_run)
+    client = TestClient(app)
+    response = client.post(
+        "/api/jobs",
+        data={
+            "source_urls": "\n".join(
+                [
+                    "https://example.com/1",
+                    "https://example.com/2",
+                    "https://example.com/3",
+                ]
+            ),
+            "platform": "douyin",
+            "data_dir": str(settings.data_dir),
+        },
+    )
+
+    assert response.status_code == 200
+    job_ids = [job["job_id"] for job in response.json()["jobs"]]
+    completed = set()
+    for _ in range(80):
+        for job_id in job_ids:
+            detail = client.get(f"/api/jobs/{job_id}")
+            assert detail.status_code == 200
+            if detail.json()["job"]["status"] == "completed":
+                completed.add(job_id)
+        if len(completed) == 3:
+            break
+        time.sleep(0.05)
+
+    assert len(completed) == 3
+    assert active["max"] == 1
+    assert started == [
+        "https://example.com/1",
+        "https://example.com/2",
+        "https://example.com/3",
+    ]
+    assert finished == started
+
+
 def test_web_batch_export_returns_zip(tmp_path, monkeypatch):
     settings = _build_settings(tmp_path)
     _write_config_files(settings)
@@ -2141,6 +3025,16 @@ def test_web_job_continue_from_summarize(tmp_path, monkeypatch):
     assert failed_job["can_continue"] is True
     assert "summarize" in failed_job["available_resume_stages"]
 
+    save_response = client.post(
+        "/api/preferences/summary-openai",
+        data={
+            "summary_api_base": "https://current-default.example.com/v1/chat/completions",
+            "summary_api_key": "sk-current-default",
+            "summary_model": "current-default-model",
+        },
+    )
+    assert save_response.status_code == 200
+
     continue_response = client.post(
         f"/api/jobs/{failed_job_id}/continue",
         data={"resume_stage": "summarize"},
@@ -2161,7 +3055,9 @@ def test_web_job_continue_from_summarize(tmp_path, monkeypatch):
     assert resumed_job["status"] == "completed"
     assert "summary_api_key" not in failed_job["request"]
     assert "summary_api_key" not in resumed_job["request"]
-    assert captured_keys == ["sk-summary", "sk-summary"]
+    assert resumed_job["request"]["summary_api_base"] == "https://current-default.example.com/v1/chat/completions"
+    assert resumed_job["request"]["summary_model"] == "current-default-model"
+    assert captured_keys == ["sk-summary", "sk-current-default"]
 
 
 def test_web_job_exposes_failure_chain(tmp_path, monkeypatch):

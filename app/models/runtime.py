@@ -60,6 +60,9 @@ class RuntimeOptions:
     summary_user_prompt: str | None = None
     summary_prompts_path: Path | None = None
     summary_providers_path: Path | None = None
+    summary_provider_override: bool = False
+    summary_provider_id: str | None = None
+    summary_provider_name: str | None = None
     calibration_prompt_id: str | None = None
     calibration_system_prompt: str | None = None
     calibration_user_prompt: str | None = None

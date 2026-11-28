@@ -21,6 +21,8 @@ from .services.bili_auth import (
     poll_bili_qrcode,
 )
 from .services.bili_cookie_store import save_bili_cookie
+from .services.douyin_browser import find_browser_executable
+from .services.douyin_cookie_store import capture_douyin_cookies
 from .services.cloud_bridge import CloudQuickreadError, run_cloud_quickread
 from .services.dependency_bootstrap import ensure_opencv_dependency
 from .services.ffmpeg_locator import inspect_ffmpeg
@@ -47,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     bili_poll.add_argument("-QrcodeKey", "--qrcode-key", required=True)
     subparsers.add_parser("bili-auth-status")
     subparsers.add_parser("bili-auth-logout")
+    subparsers.add_parser("douyin-auth")
 
     quickread = subparsers.add_parser("quickread")
     quickread.add_argument("-Source", "--source", required=True)
@@ -151,6 +154,14 @@ def main() -> int:
         return _run_quickread(args, settings)
     if args.action.startswith("bili-auth-"):
         return _handle_bili_auth_action(args, settings)
+    if args.action == "douyin-auth":
+        try:
+            path = __import__("asyncio").run(capture_douyin_cookies())
+            print(json.dumps({"action": args.action, "ok": True, "path": str(path)}, ensure_ascii=False, indent=2))
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({"action": args.action, "ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
     if args.action.startswith("vision-"):
         return _handle_vision_action(args, settings)
     if args.action.startswith("transcription-"):
@@ -239,6 +250,12 @@ def build_paths_payload(settings: Settings) -> dict[str, Any]:
 def build_doctor_payload(settings: Settings) -> dict[str, Any]:
     ffmpeg_info = inspect_ffmpeg(preferred=None, repo_root=settings.repo_root, tools_root=settings.tools_root)
     opencv_info = ensure_opencv_dependency(raise_on_failure=False)
+    douyin_browser = (
+        find_browser_executable()
+        or shutil.which("chrome")
+        or shutil.which("msedge")
+        or shutil.which("chromium")
+    )
     checks = {
         "python": {
             "available": True,
@@ -343,8 +360,19 @@ def build_doctor_payload(settings: Settings) -> dict[str, Any]:
             "exists": bool(settings.douyin_script and settings.douyin_script.exists()),
             "path": str(settings.douyin_script) if settings.douyin_script else None,
             "name": "douyin helper",
-            "required": True,
+            "required": False,
             "install_hint": "Ensure tools/douyin/douyin.js exists or set VIVID_DOUYIN_SCRIPT",
+        },
+        "douyin_browser": {
+            "available": bool(douyin_browser),
+            "browser": douyin_browser,
+            "playwright": _module_available("playwright"),
+            "name": "douyin browser",
+            "required": True,
+            "install_hint": (
+                "Douyin downloads drive a real browser session. Run pip install playwright "
+                "and make sure Chrome or Edge is installed."
+            ),
         },
         "vision_configs": {
             "api_configs": {
@@ -385,7 +413,8 @@ def build_doctor_payload(settings: Settings) -> dict[str, Any]:
             checks["torch"]["available"],
             checks["torchaudio"]["available"],
             checks["bili_helper"]["exists"],
-            checks["douyin_helper"]["exists"],
+            checks["douyin_browser"]["available"],
+            checks["douyin_browser"]["playwright"],
         ]
     )
     return {

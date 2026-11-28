@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import time
+from http.cookiejar import Cookie
 from pathlib import Path
+from typing import Any
 
 from ..constants import MEDIA_EXTS
 from ..exceptions import VividError
@@ -24,6 +26,10 @@ class YtDlpAdapter:
         *,
         subdir: str = "generic",
         extra_args: list[str] | None = None,
+        cookies_from_browser: str | None = None,
+        cookie: str | None = None,
+        cookies: list[dict[str, Any]] | None = None,
+        http_headers: dict[str, str] | None = None,
     ) -> Path:
         self._ensure_available()
         outdir = workdir / "media" / subdir
@@ -37,7 +43,14 @@ class YtDlpAdapter:
             "quiet": True,
             "no_warnings": True,
         }
-        self._download(source, options, extra_args)
+        if cookies_from_browser:
+            options["cookiesfrombrowser"] = (cookies_from_browser, None, None, None)
+        headers = dict(http_headers or {})
+        if cookie:
+            headers["Cookie"] = cookie
+        if headers:
+            options["http_headers"] = headers
+        self._download(source, options, extra_args, cookies=cookies)
         media_path = newest_file(outdir, MEDIA_EXTS)
         if not media_path:
             raise VividError("yt-dlp completed but no media file was found.")
@@ -80,6 +93,8 @@ class YtDlpAdapter:
         source: str,
         options: dict,
         extra_args: list[str] | None,
+        *,
+        cookies: list[dict[str, Any]] | None = None,
     ) -> None:
         merged_options = dict(options)
         merged_options.update(_extra_args_to_options(extra_args))
@@ -87,6 +102,7 @@ class YtDlpAdapter:
         for attempt in range(1, 3):
             try:
                 with YoutubeDL(merged_options) as downloader:
+                    _add_cookies(downloader, cookies)
                     downloader.download([source])
                 return
             except DownloadError as exc:
@@ -119,3 +135,35 @@ def _extra_args_to_options(extra_args: list[str] | None) -> dict:
     if headers:
         options["http_headers"] = headers
     return options
+
+
+def _add_cookies(downloader: Any, cookies: list[dict[str, Any]] | None) -> None:
+    for item in cookies or []:
+        name = str(item.get("name") or "")
+        value = str(item.get("value") or "")
+        domain = str(item.get("domain") or ".douyin.com")
+        if not name or not value:
+            continue
+        raw_expiry = item.get("expires")
+        expires = int(raw_expiry) if isinstance(raw_expiry, (int, float)) and raw_expiry > 0 else None
+        downloader.cookiejar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=True,
+                domain_initial_dot=domain.startswith("."),
+                path=str(item.get("path") or "/"),
+                path_specified=True,
+                secure=bool(item.get("secure")),
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": None} if item.get("httpOnly") else {},
+                rfc2109=False,
+            )
+        )

@@ -148,6 +148,8 @@ def test_calibrate_transcript_two_calls(tmp_path, monkeypatch):
     assert result.en_text == "This is the calibrated English article."
     assert result.provider == "SiliconFlow"
     assert len(requests_made) == 2
+    assert requests_made[0]["stream"] is True
+    assert requests_made[0]["json"]["stream"] is True
 
 
 def test_calibrate_transcript_resume_cn_skips_first_call(tmp_path, monkeypatch):
@@ -183,6 +185,49 @@ def test_calibrate_transcript_resume_cn_skips_first_call(tmp_path, monkeypatch):
     assert result.cn_text == "已恢复的中文"
     assert result.en_text == "English from second call."
     assert len(requests_made) == 1
+    assert requests_made[0]["stream"] is True
+    assert requests_made[0]["json"]["stream"] is True
+
+
+def test_calibrate_transcript_reports_provider_failure(tmp_path, monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        text = "<html>root endpoint</html>"
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            raise ValueError("not json")
+
+    monkeypatch.setattr("requests.post", lambda *args, **kwargs: FakeResponse())
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.parent.mkdir(exist_ok=True)
+    prompts_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {"id": "cn", "name": "cn", "system_prompt": "cn", "user_prompt_template": "cn {transcript}"},
+                    {"id": "en", "name": "en", "system_prompt": "en", "user_prompt_template": "en {transcript}"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    events = []
+    options = _make_options(tmp_path, calibration_prompts_path=prompts_path)
+
+    result = calibrate_transcript(
+        options,
+        "原始逐字稿内容",
+        event_callback=lambda stage, message, data=None: events.append((stage, message, data)),
+    )
+
+    failed_events = [event for event in events if event[0] == "calibration_failed"]
+    assert result.provider == "rule-based fallback"
+    assert failed_events
+    assert failed_events[0][2]["error_type"] == "VividError"
+    assert "non-JSON response" in failed_events[0][2]["error"]
 
 
 def _make_options(tmp_path, **overrides):

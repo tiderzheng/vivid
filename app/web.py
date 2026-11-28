@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -50,6 +50,7 @@ from .subsystems.transcription.catalog import TRANSCRIPTION_MODEL_INFO, TRANSCRI
 from .subsystems.transcription.store import load_transcription_store
 from .subsystems.vision.resolver import build_vision_request_config
 from .subsystems.vision.store import load_vision_store
+from .utils.openai_compat import chat_completions_url, chat_response_content
 
 TERMINAL_JOB_STATUSES = {"completed", "failed", "cancelled"}
 SENSITIVE_JOB_KEYS = {
@@ -134,6 +135,31 @@ class SimpleSummaryDiagnosticConfig:
     api_key: str | None = None
 
 
+@dataclass(slots=True)
+class ManagedSummaryProvider:
+    id: str
+    name: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    enabled: bool = True
+    source: str = "preference"
+
+    def to_payload(self, *, include_secret: bool = False) -> dict[str, Any]:
+        payload = {
+            "id": self.id,
+            "name": self.name,
+            "base_url": self.base_url,
+            "model": self.model,
+            "enabled": self.enabled,
+            "source": self.source,
+            "has_api_key": bool(self.api_key),
+        }
+        if include_secret:
+            payload["api_key"] = self.api_key
+        return payload
+
+
 class WebJobManager:
     def __init__(self, history_path: Path, max_workers: int = 1) -> None:
         self.history_path = history_path
@@ -149,6 +175,46 @@ class WebJobManager:
         with self.lock:
             job_ids = list(reversed(self.order[-limit:]))
             return [self._record_to_dict(self.records[job_id]) for job_id in job_ids if job_id in self.records]
+
+    def query_jobs(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 10,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        page = max(1, int(page or 1))
+        page_size = min(100, max(1, int(page_size or 10)))
+        keyword = (query or "").strip().lower()
+        with self.lock:
+            ordered_records = [
+                self.records[job_id]
+                for job_id in reversed(self.order)
+                if job_id in self.records
+            ]
+            if keyword:
+                ordered_records = [
+                    record
+                    for record in ordered_records
+                    if _job_matches_query(record, keyword)
+                ]
+            total = len(ordered_records)
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            page = min(page, total_pages)
+            offset = (page - 1) * page_size
+            page_records = ordered_records[offset : offset + page_size]
+            return {
+                "jobs": [self._record_to_dict(record) for record in page_records],
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total,
+                    "total_pages": total_pages,
+                    "has_prev": page > 1,
+                    "has_next": page < total_pages,
+                    "query": query or "",
+                },
+            }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.lock:
@@ -171,10 +237,54 @@ class WebJobManager:
             }
 
     def submit(self, settings: Settings, values: dict[str, Any]) -> dict[str, Any]:
+        values = dict(values)
+        job = self._create_queued_job(values)
+        job_id = str(job["job_id"])
+        self.executor.submit(self._run_job, settings, job_id, values, _invoke_run_quickread, run_quickread)
+        with self.lock:
+            return self._record_to_dict(self.records[job_id])
+
+    def submit_many(self, settings: Settings, payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(payloads) == 1:
+            return [self.submit(settings, dict(payloads[0]))]
+        jobs: list[dict[str, Any]] = []
+        run_items: list[tuple[str, dict[str, Any]]] = []
+        batch_count = len(payloads)
+        for index, payload in enumerate(payloads, start=1):
+            values = dict(payload)
+            job = self._create_queued_job(
+                values,
+                batch_index=index if batch_count > 1 else None,
+                batch_count=batch_count if batch_count > 1 else None,
+            )
+            jobs.append(job)
+            run_items.append((str(job["job_id"]), values))
+        if run_items:
+            self.executor.submit(
+                self._run_jobs_serial,
+                settings,
+                run_items,
+                _invoke_run_quickread,
+                run_quickread,
+            )
+        return jobs
+
+    def _create_queued_job(
+        self,
+        values: dict[str, Any],
+        *,
+        batch_index: int | None = None,
+        batch_count: int | None = None,
+    ) -> dict[str, Any]:
         now = _now_iso()
         job_id = uuid4().hex[:12]
         source = str(values.get("source") or "")
         secret_values = _job_secret_values(values)
+        event_data: dict[str, Any] = {"source": source}
+        event_message = "任务已创建并进入队列"
+        if batch_index is not None and batch_count is not None:
+            event_data.update({"batch_index": batch_index, "batch_count": batch_count})
+            event_message = f"批量任务已创建并进入队列（{batch_index}/{batch_count}）"
         record = WebJobRecord(
             job_id=job_id,
             status="queued",
@@ -187,7 +297,7 @@ class WebJobManager:
             request=_stored_request(values),
             project_name=_text_or_none(values.get("project_name")),
             workdir=_text_or_none(values.get("resume_workdir")),
-            events=[_build_event("queued", "任务已创建并进入队列", {"source": source})],
+            events=[_build_event("queued", event_message, event_data)],
             data_paths=_job_data_paths_from_values(values),
         )
         with self.lock:
@@ -196,12 +306,17 @@ class WebJobManager:
                 self.secret_values[job_id] = secret_values
             self.order.append(job_id)
             self._save_locked()
-        self.executor.submit(self._run_job, settings, job_id, values, _invoke_run_quickread, run_quickread)
-        with self.lock:
-            return self._record_to_dict(self.records[job_id])
+            return self._record_to_dict(record)
 
-    def submit_many(self, settings: Settings, payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [self.submit(settings, dict(values)) for values in payloads]
+    def _run_jobs_serial(
+        self,
+        settings: Settings,
+        run_items: list[tuple[str, dict[str, Any]]],
+        runner_invoker,
+        runner,
+    ) -> None:
+        for job_id, values in run_items:
+            self._run_job(settings, job_id, values, runner_invoker, runner)
 
     def retry(
         self,
@@ -217,6 +332,7 @@ class WebJobManager:
                 raise RuntimeError("job is not in terminal state")
             values = dict(record.request)
             values.update(self.secret_values.get(job_id, {}))
+        values = _refresh_summary_provider_for_rerun(settings, values)
         if overrides:
             values.update(overrides)
         source = _text_or_none(values.get("source"))
@@ -238,6 +354,7 @@ class WebJobManager:
             values.update(self.secret_values.get(job_id, {}))
             workdir = self._resolve_record_workdir(record)
             resume_details = self._resume_details(record, workdir)
+        values = _refresh_summary_provider_for_rerun(settings, values)
         if not workdir:
             raise ValueError("job workdir is missing")
         workdir_path = Path(workdir).expanduser()
@@ -762,15 +879,36 @@ async def bootstrap() -> dict[str, Any]:
         "options": _options_payload(settings),
         "dependencies": {"opencv": dependency_status},
         "stats": manager.stats(),
-        "jobs": manager.list_jobs(limit=20),
+        **manager.query_jobs(page=1, page_size=10),
     }
 
 
 @app.get("/api/jobs")
-async def list_jobs(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
+async def list_jobs(
+    limit: int | None = Query(None, ge=1, le=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    q: str = Query("", max_length=200),
+) -> dict[str, Any]:
     settings = load_settings()
     manager = get_job_manager(settings)
-    return {"ok": True, "jobs": manager.list_jobs(limit=limit)}
+    if limit is not None and not q and page == 1:
+        jobs = manager.list_jobs(limit=limit)
+        return {
+            "ok": True,
+            "jobs": jobs,
+            "stats": manager.stats(),
+            "pagination": {
+                "page": 1,
+                "page_size": limit,
+                "total": len(jobs),
+                "total_pages": 1,
+                "has_prev": False,
+                "has_next": False,
+                "query": "",
+            },
+        }
+    return {"ok": True, "stats": manager.stats(), **manager.query_jobs(page=page, page_size=page_size, query=q)}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1037,6 +1175,8 @@ async def set_default_summary_openai(request: Request) -> dict[str, Any]:
     settings = load_settings()
     form = await request.form()
     payload = {
+        "summary_provider_id": _clean_form_value(form.get("summary_provider_id")) or "manual",
+        "summary_provider_name": _clean_form_value(form.get("summary_provider_name")) or "Manual provider",
         "summary_api_base": _clean_form_value(form.get("summary_api_base")),
         "summary_api_key": _clean_form_value(form.get("summary_api_key")),
         "summary_model": _clean_form_value(form.get("summary_model")),
@@ -1047,6 +1187,52 @@ async def set_default_summary_openai(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="summary_model is required")
     save_preferred_summary_openai(settings, payload)
     return {"ok": True, **payload}
+
+
+@app.get("/api/preferences/summary-providers")
+async def list_summary_providers() -> dict[str, Any]:
+    settings = load_settings()
+    return {"ok": True, **summary_provider_preferences_payload(settings)}
+
+
+@app.post("/api/preferences/summary-providers")
+async def save_summary_provider(request: Request) -> dict[str, Any]:
+    settings = load_settings()
+    form = await request.form()
+    provider_id = _summary_provider_id(_clean_form_value(form.get("provider_id")) or _clean_form_value(form.get("name")) or "provider")
+    provider = ManagedSummaryProvider(
+        id=provider_id,
+        name=_clean_form_value(form.get("name")) or provider_id,
+        base_url=_clean_form_value(form.get("base_url")),
+        model=_clean_form_value(form.get("model")),
+        api_key=_clean_form_value(form.get("api_key")),
+        enabled=not _bool_value(form.get("disabled")),
+    )
+    _validate_managed_summary_provider(provider)
+    save_managed_summary_provider(settings, provider, select=_bool_value(form.get("select")))
+    return {"ok": True, **summary_provider_preferences_payload(settings)}
+
+
+@app.post("/api/preferences/summary-providers/select")
+async def select_summary_provider(request: Request) -> dict[str, Any]:
+    settings = load_settings()
+    form = await request.form()
+    provider_id = _clean_form_value(form.get("provider_id"))
+    if not provider_id:
+        raise HTTPException(status_code=400, detail="provider_id is required")
+    provider = select_managed_summary_provider(settings, provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="provider not found")
+    return {"ok": True, "selected_id": provider.id, "selected": provider.to_payload()}
+
+
+@app.delete("/api/preferences/summary-providers/{provider_id}")
+async def delete_summary_provider(provider_id: str) -> dict[str, Any]:
+    settings = load_settings()
+    removed = delete_managed_summary_provider(settings, provider_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="provider not found")
+    return {"ok": True, **summary_provider_preferences_payload(settings)}
 
 
 @app.post("/api/diagnostics/vision-openai")
@@ -1126,6 +1312,8 @@ def _collect_base_request_values(form: Any, settings: Settings) -> dict[str, Any
     preferred_output_dir = load_preferred_output_dir(settings)
     preferred_vision_openai = load_preferred_vision_openai(settings)
     preferred_summary_openai = load_preferred_summary_openai(settings)
+    job_summary_openai = _job_summary_openai_values(form, preferred_summary_openai, settings)
+    _validate_summary_openai_values(job_summary_openai)
     bili_cookie = _clean_form_value(form.get("bili_cookie"))
     _persist_bili_cookie_if_present(settings.repo_root, bili_cookie, source="web")
     values = {
@@ -1153,9 +1341,11 @@ def _collect_base_request_values(form: Any, settings: Settings) -> dict[str, Any
         "vision_timeout": _clean_form_value(form.get("vision_timeout")) or preferred_vision_openai.get("vision_timeout"),
         "vision_sample_ms": _clean_form_value(form.get("vision_sample_ms")),
         "vision_min_duration_ms": _clean_form_value(form.get("vision_min_duration_ms")),
-        "summary_api_base": _clean_form_value(form.get("summary_api_base")) or preferred_summary_openai.get("summary_api_base"),
-        "summary_api_key": _clean_form_value(form.get("summary_api_key")) or preferred_summary_openai.get("summary_api_key"),
-        "summary_model": _clean_form_value(form.get("summary_model")) or preferred_summary_openai.get("summary_model"),
+        "summary_provider_id": job_summary_openai.get("summary_provider_id"),
+        "summary_provider_name": job_summary_openai.get("summary_provider_name"),
+        "summary_api_base": job_summary_openai.get("summary_api_base"),
+        "summary_api_key": job_summary_openai.get("summary_api_key"),
+        "summary_model": job_summary_openai.get("summary_model"),
         "prefer_ocr": _bool_value(form.get("prefer_ocr")),
         "force_ocr": _bool_value(form.get("force_ocr")),
         "no_keep_files": _checkbox_to_no_keep_files(form),
@@ -1164,6 +1354,74 @@ def _collect_base_request_values(form: Any, settings: Settings) -> dict[str, Any
     if sessdata:
         values["sessdata"] = sessdata
     return values
+
+
+def _job_summary_openai_values(
+    form: Any,
+    preferred_summary_openai: dict[str, Any],
+    settings: Settings,
+) -> dict[str, Any]:
+    form_values = {
+        "summary_api_base": _clean_form_value(form.get("summary_api_base")),
+        "summary_api_key": _clean_form_value(form.get("summary_api_key")),
+        "summary_model": _clean_form_value(form.get("summary_model")),
+    }
+    selected_provider_id = _clean_form_value(form.get("summary_provider_id"))
+    if _summary_openai_has_any_value(form_values) and _bool_value(form.get("summary_provider_changed")):
+        return _merge_selected_summary_provider_secret(settings, selected_provider_id, form_values)
+    if selected_provider_id:
+        provider = _find_summary_provider(settings, selected_provider_id)
+        if not provider:
+            raise HTTPException(status_code=400, detail="summary provider not found")
+        return _summary_values_from_provider(provider)
+    if _summary_openai_has_provider(preferred_summary_openai):
+        return _clean_summary_openai_values(preferred_summary_openai)
+    if _summary_openai_has_any_value(form_values) and not _summary_openai_matches_defaults(settings, form_values):
+        return form_values
+    return {}
+
+
+def _summary_openai_has_any_value(payload: dict[str, Any]) -> bool:
+    return any(
+        _text_or_none(payload.get(key))
+        for key in ("summary_provider_id", "summary_api_base", "summary_api_key", "summary_model")
+    )
+
+
+def _summary_openai_has_provider(payload: dict[str, Any]) -> bool:
+    return bool(_text_or_none(payload.get("summary_api_base")) and _text_or_none(payload.get("summary_model")))
+
+
+def _merge_selected_summary_provider_secret(
+    settings: Settings,
+    provider_id: str | None,
+    values: dict[str, Any],
+) -> dict[str, Any]:
+    if _text_or_none(values.get("summary_api_key")) or not provider_id:
+        return values
+    provider = _find_summary_provider(settings, provider_id)
+    if not provider or not provider.api_key:
+        return values
+    return {**values, "summary_api_key": provider.api_key}
+
+
+def _summary_openai_matches_defaults(settings: Settings, payload: dict[str, Any]) -> bool:
+    defaults = _default_summary_openai_values(settings)
+    return (
+        not _text_or_none(payload.get("summary_provider_id"))
+        and not _text_or_none(payload.get("summary_api_key"))
+        and _text_or_none(payload.get("summary_api_base")) == _text_or_none(defaults.get("summary_api_base"))
+        and _text_or_none(payload.get("summary_model")) == _text_or_none(defaults.get("summary_model"))
+    )
+
+
+def _validate_summary_openai_values(payload: dict[str, Any]) -> None:
+    if not _summary_openai_has_any_value(payload):
+        return
+    if not _text_or_none(payload.get("summary_api_base")):
+        raise HTTPException(status_code=400, detail="summary_api_base is required")
+    if not _text_or_none(payload.get("summary_model")):
+        raise HTTPException(status_code=400, detail="summary_model is required")
 
 
 async def _collect_retry_overrides(request: Request, settings: Settings | None = None) -> dict[str, Any]:
@@ -1245,10 +1503,7 @@ def _settings_defaults(
     vision_store = load_vision_store(settings.vision_api_configs_path, settings.vision_prompts_path)
     selected_config = vision_store.get_api_config(settings.vision_api_config_id)
     selected_prompt = vision_store.get_prompt(settings.vision_prompt_id)
-    selected_summary_provider = _selected_summary_provider_defaults(settings)
-    summary_api_base = selected_summary_provider.get("summary_api_base")
-    if settings.siliconflow_base_url != DEFAULT_SILICONFLOW_BASE:
-        summary_api_base = settings.siliconflow_base_url
+    default_summary_openai = _default_summary_openai_values(settings)
     return {
         "data_dir": str(preferred_output_dir or settings.data_dir),
         "output_format": settings.default_format,
@@ -1271,14 +1526,30 @@ def _settings_defaults(
         "vision_system_prompt": preferred_vision_openai.get("vision_system_prompt") or (selected_config.system_prompt if selected_config else settings.vision_system_prompt),
         "vision_sample_ms": settings.vision_sample_ms,
         "vision_min_duration_ms": settings.vision_min_duration_ms,
-        "summary_api_base": preferred_summary_openai.get("summary_api_base") or summary_api_base or settings.siliconflow_base_url,
+        "summary_provider_id": preferred_summary_openai.get("summary_provider_id") or default_summary_openai.get("summary_provider_id"),
+        "summary_provider_name": preferred_summary_openai.get("summary_provider_name") or default_summary_openai.get("summary_provider_name"),
+        "summary_api_base": preferred_summary_openai.get("summary_api_base") or default_summary_openai.get("summary_api_base"),
         "summary_api_key": preferred_summary_openai.get("summary_api_key"),
-        "summary_model": (
-            preferred_summary_openai.get("summary_model")
-            or settings.siliconflow_model
-            or selected_summary_provider.get("summary_model")
-        ),
+        "summary_model": preferred_summary_openai.get("summary_model") or default_summary_openai.get("summary_model"),
         "keep_files": True,
+    }
+
+
+def _default_summary_openai_values(settings: Settings) -> dict[str, str | None]:
+    selected_provider = _selected_managed_summary_provider(settings)
+    if selected_provider:
+        return _summary_values_from_provider(selected_provider)
+    selected_summary_provider = _selected_summary_provider_defaults(settings)
+    summary_api_base = selected_summary_provider.get("summary_api_base")
+    summary_model = selected_summary_provider.get("summary_model")
+    if settings.siliconflow_base_url != DEFAULT_SILICONFLOW_BASE:
+        summary_api_base = settings.siliconflow_base_url
+        summary_model = settings.siliconflow_model or summary_model
+    return {
+        "summary_provider_id": selected_summary_provider.get("summary_provider_id"),
+        "summary_provider_name": selected_summary_provider.get("summary_provider_name"),
+        "summary_api_base": summary_api_base or settings.siliconflow_base_url,
+        "summary_model": settings.siliconflow_model or summary_model,
     }
 
 
@@ -1289,6 +1560,8 @@ def _selected_summary_provider_defaults(settings: Settings) -> dict[str, str]:
         return {}
     provider = providers[0]
     return {
+        "summary_provider_id": provider.id,
+        "summary_provider_name": provider.name,
         "summary_api_base": provider.base_url,
         "summary_model": provider.model,
     }
@@ -1308,6 +1581,7 @@ def _options_payload(settings: Settings) -> dict[str, Any]:
         "vision_api_configs": vision_store.to_api_payload(),
         "vision_prompts": vision_store.to_prompt_payload(),
         "transcription_presets": transcription_store.to_payload(),
+        "summary_providers": summary_provider_preferences_payload(settings),
     }
 
 
@@ -1440,6 +1714,8 @@ def _public_request(values: dict[str, Any]) -> dict[str, Any]:
         "vision_timeout",
         "vision_sample_ms",
         "vision_min_duration_ms",
+        "summary_provider_id",
+        "summary_provider_name",
         "summary_api_base",
         "summary_model",
         "prefer_ocr",
@@ -1451,6 +1727,58 @@ def _public_request(values: dict[str, Any]) -> dict[str, Any]:
 
 def _stored_request(values: dict[str, Any]) -> dict[str, Any]:
     return _public_request(values)
+
+
+def _job_matches_query(record: WebJobRecord, keyword: str) -> bool:
+    haystack = [
+        record.job_id,
+        record.status,
+        record.stage,
+        record.message,
+        record.source,
+        record.platform,
+        record.title,
+        record.project_name,
+        record.created_at,
+        record.updated_at,
+        record.error,
+    ]
+    request = record.request if isinstance(record.request, dict) else {}
+    haystack.extend(
+        str(request.get(key) or "")
+        for key in ("source", "project_name", "forced_platform", "output_format", "whisper_model")
+    )
+    if isinstance(record.result, dict):
+        source = record.result.get("source")
+        if isinstance(source, dict):
+            haystack.extend(str(source.get(key) or "") for key in ("title", "platform", "raw_source"))
+        summary = record.result.get("summary")
+        if isinstance(summary, dict):
+            haystack.extend(str(summary.get(key) or "") for key in ("title", "one_line", "overview"))
+    return keyword in " ".join(str(value or "").lower() for value in haystack)
+
+
+def _refresh_summary_provider_for_rerun(settings: Settings, values: dict[str, Any]) -> dict[str, Any]:
+    refreshed = dict(values)
+    for key in (
+        "summary_provider_changed",
+        "summary_provider_id",
+        "summary_provider_name",
+        "summary_api_base",
+        "summary_api_key",
+        "summary_model",
+    ):
+        refreshed.pop(key, None)
+    selected_provider = _selected_managed_summary_provider(settings)
+    if selected_provider:
+        refreshed.update(_summary_values_from_provider(selected_provider))
+        _validate_summary_openai_values(refreshed)
+        return refreshed
+    preferred_summary_openai = load_preferred_summary_openai(settings)
+    if _summary_openai_has_provider(preferred_summary_openai):
+        refreshed.update(_clean_summary_openai_values(preferred_summary_openai))
+        _validate_summary_openai_values(refreshed)
+    return refreshed
 
 
 def _job_secret_values(values: dict[str, Any]) -> dict[str, Any]:
@@ -1487,15 +1815,8 @@ def _diagnostic_vision_config(settings: Settings, form: Any):
 
 def _diagnostic_summary_config(settings: Settings, form: Any):
     preferred_summary_openai = load_preferred_summary_openai(settings)
-    values = {
-        "source": "__diagnostic__",
-        "summary_api_base": _clean_form_value(form.get("summary_api_base"))
-        or preferred_summary_openai.get("summary_api_base"),
-        "summary_api_key": _clean_form_value(form.get("summary_api_key"))
-        or preferred_summary_openai.get("summary_api_key"),
-        "summary_model": _clean_form_value(form.get("summary_model"))
-        or preferred_summary_openai.get("summary_model"),
-    }
+    values = {"source": "__diagnostic__", **_diagnostic_summary_values(form, preferred_summary_openai, settings)}
+    _validate_summary_openai_values(values)
     providers = build_summary_provider_configs(build_runtime_options(settings, values))
     if providers:
         return providers[0]
@@ -1508,6 +1829,31 @@ def _diagnostic_summary_config(settings: Settings, form: Any):
         model=model,
         api_key=_text_or_none(values.get("summary_api_key")),
     )
+
+
+def _diagnostic_summary_values(
+    form: Any,
+    preferred_summary_openai: dict[str, Any],
+    settings: Settings,
+) -> dict[str, Any]:
+    form_values = {
+        "summary_api_base": _clean_form_value(form.get("summary_api_base")),
+        "summary_api_key": _clean_form_value(form.get("summary_api_key")),
+        "summary_model": _clean_form_value(form.get("summary_model")),
+    }
+    selected_provider_id = _clean_form_value(form.get("summary_provider_id"))
+    if _summary_openai_has_any_value(form_values) and _bool_value(form.get("summary_provider_changed")):
+        return _merge_selected_summary_provider_secret(settings, selected_provider_id, form_values)
+    if selected_provider_id:
+        provider = _find_summary_provider(settings, selected_provider_id)
+        if not provider:
+            raise HTTPException(status_code=400, detail="summary provider not found")
+        return _summary_values_from_provider(provider)
+    if _summary_openai_has_any_value(form_values):
+        return form_values
+    if _summary_openai_has_provider(preferred_summary_openai):
+        return _clean_summary_openai_values(preferred_summary_openai)
+    return _default_summary_openai_values(settings)
 
 
 _DIAGNOSTIC_IMAGE_DATA_URL = (
@@ -1531,46 +1877,42 @@ def _diagnose_openai_chat(
         headers["Authorization"] = f"Bearer {api_key}"
     started = time.perf_counter()
     try:
-        response = requests.post(
-            url,
+        response = _post_diagnostic_openai_chat(
+            url=url,
             headers=headers,
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": 0,
-                "max_tokens": 16,
-            },
-            timeout=max(1, int(timeout or 20)),
+            model=model,
+            messages=messages,
+            timeout=timeout,
+            stream_response=True,
         )
-        elapsed_ms = round((time.perf_counter() - started) * 1000)
-        if response.status_code >= 400:
-            return {
-                "ok": False,
-                "status_code": response.status_code,
-                "elapsed_ms": elapsed_ms,
-                "message": _diagnostic_error_message(response),
-            }
-        content, parse_error = _diagnostic_response_content(response)
-        if parse_error:
-            return {
-                "ok": False,
-                "status_code": response.status_code,
-                "elapsed_ms": elapsed_ms,
-                "message": parse_error,
-            }
-        if "ok" not in content.lower():
-            return {
-                "ok": False,
-                "status_code": response.status_code,
-                "elapsed_ms": elapsed_ms,
-                "message": f"模型有响应，但未返回 OK：{content[:200] or '空响应'}",
-            }
-        return {
-            "ok": True,
-            "status_code": response.status_code,
-            "elapsed_ms": elapsed_ms,
-            "message": content,
-        }
+        try:
+            result, retry_non_stream = _diagnostic_result_from_response(
+                response,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+                allow_empty_stream_retry=True,
+            )
+        finally:
+            _close_response(response)
+        if not retry_non_stream:
+            return result
+
+        response = _post_diagnostic_openai_chat(
+            url=url,
+            headers=headers,
+            model=model,
+            messages=messages,
+            timeout=timeout,
+            stream_response=False,
+        )
+        try:
+            result, _ = _diagnostic_result_from_response(
+                response,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+                allow_empty_stream_retry=False,
+            )
+            return result
+        finally:
+            _close_response(response)
     except requests.RequestException as exc:
         return {
             "ok": False,
@@ -1586,34 +1928,101 @@ def _join_openai_chat_url(base_url: str, api_path: str | None = None) -> str:
         return path
     base = base_url.rstrip("/")
     if not path:
-        return base
+        return chat_completions_url(base)
     return base + "/" + path.lstrip("/")
 
 
-def _diagnostic_response_content(response: requests.Response) -> tuple[str, str | None]:
+def _post_diagnostic_openai_chat(
+    *,
+    url: str,
+    headers: dict[str, str],
+    model: str,
+    messages: list[dict[str, Any]],
+    timeout: int,
+    stream_response: bool,
+) -> requests.Response:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": 64,
+    }
+    if stream_response:
+        payload["stream"] = True
+    return requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=max(1, int(timeout or 20)),
+        stream=stream_response,
+    )
+
+
+def _diagnostic_result_from_response(
+    response: requests.Response,
+    *,
+    elapsed_ms: int,
+    allow_empty_stream_retry: bool,
+) -> tuple[dict[str, Any], bool]:
+    if response.status_code >= 400:
+        return (
+            {
+                "ok": False,
+                "status_code": response.status_code,
+                "elapsed_ms": elapsed_ms,
+                "message": _diagnostic_error_message(response),
+            },
+            False,
+        )
+    content, parse_error, parse_error_code = _diagnostic_response_content(response)
+    if parse_error:
+        if allow_empty_stream_retry and parse_error_code == "empty_streamed_response":
+            return ({}, True)
+        return (
+            {
+                "ok": False,
+                "status_code": response.status_code,
+                "elapsed_ms": elapsed_ms,
+                "message": parse_error,
+            },
+            False,
+        )
+    if "ok" not in content.lower():
+        return (
+            {
+                "ok": False,
+                "status_code": response.status_code,
+                "elapsed_ms": elapsed_ms,
+                "message": f"模型有响应，但未返回 OK：{content[:200] or '空响应'}",
+            },
+            False,
+        )
+    return (
+        {
+            "ok": True,
+            "status_code": response.status_code,
+            "elapsed_ms": elapsed_ms,
+            "message": content,
+        },
+        False,
+    )
+
+
+def _diagnostic_response_content(response: requests.Response) -> tuple[str, str | None, str | None]:
     try:
-        payload = response.json()
-    except ValueError:
+        content = chat_response_content(response)
+    except ValueError as exc:
+        detail = str(exc)
+        if detail == "empty streamed response":
+            return "", f"接口返回内容无法解析：{detail}", "empty_streamed_response"
+        if detail != "non-JSON response":
+            return "", f"接口返回内容无法解析：{detail}", None
         text = response.text.strip()
-        return "", f"接口返回的不是有效 JSON：{text[:200] if text else '空响应'}"
-    if not isinstance(payload, dict):
-        return "", "接口返回 JSON 结构无效：根对象不是 object"
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return "", f"接口未返回 choices，无法确认 key/model 可用：{str(payload)[:300]}"
-    first = choices[0]
-    if not isinstance(first, dict):
-        return "", "接口返回 choices 结构无效"
-    message = first.get("message")
-    if not isinstance(message, dict):
-        return "", "接口返回 choices[0].message 结构无效"
-    content = message.get("content", "")
-    if isinstance(content, list) and content and isinstance(content[0], dict):
-        content = content[0].get("text", "")
-    text = str(content or "").strip()
+        return "", f"接口返回的不是有效 JSON：{text[:200] if text else '空响应'}", None
+    text = content.strip()
     if not text:
-        return "", "模型返回了空内容，无法确认 key/model 可用"
-    return text[:200], None
+        return "", "模型返回了空内容，无法确认 key/model 可用", None
+    return text[:200], None, None
 
 
 def _diagnostic_error_message(response: requests.Response) -> str:
@@ -1628,6 +2037,12 @@ def _diagnostic_error_message(response: requests.Response) -> str:
         if message:
             return message[:300]
     return str(payload)[:300]
+
+
+def _close_response(response: requests.Response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
 
 
 def _diagnostic_timeout(value: Any) -> int:
@@ -1713,6 +2128,11 @@ def _render_index() -> str:
     .hint { font-size:12px; color:var(--muted); }
     .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:10px 0; }
     .toolbar button { width:auto; padding:8px 12px; }
+    .history-controls { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; margin-bottom:10px; align-items:end; }
+    .history-controls label { min-width:120px; }
+    .pagination { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-top:10px; }
+    .pagination .page-actions { display:flex; gap:8px; align-items:center; }
+    .pagination button { width:auto; padding:8px 12px; }
     .check { width:auto; margin:0; }
     .auth-panel { border:1px solid var(--line); border-radius:10px; padding:12px; background:#111419; display:grid; gap:10px; }
     .auth-actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
@@ -1732,7 +2152,7 @@ def _render_index() -> str:
     }
     @media (max-width: 680px) {
       .page { padding:12px; }
-      .grid2,.grid3,.quick-actions,.action-buttons,.submit-row,.auth-actions { grid-template-columns:1fr; }
+      .grid2,.grid3,.quick-actions,.action-buttons,.submit-row,.auth-actions,.history-controls { grid-template-columns:1fr; }
       .stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
     }
   </style>
@@ -1881,7 +2301,16 @@ def _render_index() -> str:
               </span>
             </summary>
             <div class="accordion-body">
+              <input type="hidden" name="summary_provider_id" value="" />
+              <input type="hidden" name="summary_provider_name" value="" />
+              <label>Provider
+                <select id="summary-provider-select"></select>
+              </label>
+              <label>Provider 名称
+                <input name="summary_provider_label" placeholder="SiliconFlow / OpenAI / 本地模型" />
+              </label>
               <label>API Base
+                <input type="hidden" name="summary_provider_changed" value="" />
                 <input name="summary_api_base" placeholder="https://api.example.com/v1/chat/completions" />
               </label>
               <div class="grid2">
@@ -1896,7 +2325,8 @@ def _render_index() -> str:
                 <div class="hint">这组配置同时用于总结 AI 和矫正 AI，会优先于默认 SiliconFlow 配置。</div>
                 <div class="action-buttons">
                   <button id="test-summary-openai-btn" class="secondary" type="button">检测总结/矫正 AI</button>
-                  <button id="save-summary-openai-btn" class="secondary" type="button">设为默认总结/矫正 AI</button>
+                  <button id="save-summary-provider-btn" class="secondary" type="button">保存 Provider</button>
+                  <button id="select-summary-provider-btn" class="secondary" type="button">设为当前 Provider</button>
                 </div>
               </div>
               <div id="summary-openai-diagnostic" class="hint diagnostic-message"></div>
@@ -1987,7 +2417,17 @@ def _render_index() -> str:
           <span id="history-count" class="muted">0 条</span>
         </div>
         <div id="history-stats" class="stats"></div>
-        <input id="history-filter" placeholder="按标题、来源或状态过滤" style="margin-bottom:10px;" />
+        <div class="history-controls">
+          <input id="history-filter" placeholder="按标题、来源、状态、任务 ID 搜索" />
+          <label>每页
+            <select id="history-page-size">
+              <option value="10">10 条</option>
+              <option value="20">20 条</option>
+              <option value="50">50 条</option>
+              <option value="100">100 条</option>
+            </select>
+          </label>
+        </div>
         <div class="toolbar">
           <span id="selection-count" class="hint">已选 0 条</span>
           <button id="select-visible-btn" class="secondary" type="button">选中当前筛选</button>
@@ -1995,23 +2435,50 @@ def _render_index() -> str:
           <button id="export-selected-btn" class="secondary" type="button">导出选中任务</button>
         </div>
         <div id="job-history" class="list"></div>
+        <div class="pagination">
+          <span id="history-page-info" class="hint">第 1 / 1 页</span>
+          <div class="page-actions">
+            <button id="history-prev-page" class="secondary" type="button">上一页</button>
+            <button id="history-next-page" class="secondary" type="button">下一页</button>
+          </div>
+        </div>
       </section>
     </div>
   </div>
   <script>
-    const state = { bootstrap: null, activeJobId: null, pollTimer: null, eventSource: null, file: null, jobs: [], selectedJobIds: new Set(), biliQrCodeKey: null, biliAuthTimer: null };
+    const state = { bootstrap: null, activeJobId: null, pollTimer: null, eventSource: null, file: null, jobs: [], selectedJobIds: new Set(), history: { page: 1, pageSize: 10, query: "", total: 0, totalPages: 1 }, historySearchTimer: null, biliQrCodeKey: null, biliAuthTimer: null };
     const storageKey = "vivid-web-ui-form";
+    const storageIgnoredFields = new Set([
+      "bili_cookie",
+      "sessdata",
+      "summary_provider_changed",
+      "summary_provider_id",
+      "summary_provider_name",
+      "summary_provider_label",
+      "summary_api_base",
+      "summary_api_key",
+      "summary_model",
+      "vision_api_base",
+      "vision_api_path",
+      "vision_api_key",
+      "vision_model",
+    ]);
     document.addEventListener("DOMContentLoaded", async () => {
       bindDropzone();
+      bindProviderDirtyFields();
       document.getElementById("quickread-form").addEventListener("submit", submitJob);
       document.getElementById("refresh-btn").addEventListener("click", refreshHistory);
       document.getElementById("save-output-dir-btn").addEventListener("click", saveDefaultOutputDir);
       document.getElementById("save-vision-openai-btn").addEventListener("click", saveDefaultVisionOpenAi);
       document.getElementById("test-vision-openai-btn").addEventListener("click", testVisionOpenAi);
-      document.getElementById("save-summary-openai-btn").addEventListener("click", saveDefaultSummaryOpenAi);
+      document.getElementById("save-summary-provider-btn").addEventListener("click", saveSummaryProvider);
+      document.getElementById("select-summary-provider-btn").addEventListener("click", selectSummaryProvider);
       document.getElementById("test-summary-openai-btn").addEventListener("click", testSummaryOpenAi);
       document.getElementById("media-file").addEventListener("change", onFilePicked);
-      document.getElementById("history-filter").addEventListener("input", () => renderHistory(state.jobs));
+      document.getElementById("history-filter").addEventListener("input", onHistorySearchInput);
+      document.getElementById("history-page-size").addEventListener("change", onHistoryPageSizeChange);
+      document.getElementById("history-prev-page").addEventListener("click", () => changeHistoryPage(-1));
+      document.getElementById("history-next-page").addEventListener("click", () => changeHistoryPage(1));
       document.getElementById("select-visible-btn").addEventListener("click", selectVisibleJobs);
       document.getElementById("clear-selection-btn").addEventListener("click", clearSelectedJobs);
       document.getElementById("export-selected-btn").addEventListener("click", exportSelectedJobs);
@@ -2037,9 +2504,12 @@ def _render_index() -> str:
       fillSelectFromItems("transcription_preset_id", payload.options.transcription_presets.items, payload.options.transcription_presets.selected_id);
       fillSelectFromItems("vision_api_config_id", payload.options.vision_api_configs.items, payload.options.vision_api_configs.selected_id);
       fillSelectFromItems("vision_prompt_id", payload.options.vision_prompts, payload.defaults.vision_prompt_id);
+      renderSummaryProviders(payload.options.summary_providers || { items: [], selected_id: null });
       applyDefaults(payload.defaults);
+      applySelectedSummaryProvider(payload.options.summary_providers || { items: [], selected_id: null });
       renderStats(payload.stats || {});
       state.jobs = payload.jobs || [];
+      applyHistoryPagination(payload.pagination || {});
       pruneSelectedJobs();
       renderHistory(state.jobs);
       
@@ -2066,6 +2536,24 @@ def _render_index() -> str:
       updateInfo(); // 初始显示
     }
 
+    function bindProviderDirtyFields() {
+      for (const name of ["summary_provider_label", "summary_api_base", "summary_api_key", "summary_model"]) {
+        const field = document.querySelector(`[name="${name}"]`);
+        if (!field) continue;
+        field.addEventListener("input", () => markSummaryProviderChanged());
+        field.addEventListener("change", () => markSummaryProviderChanged());
+      }
+      const select = document.getElementById("summary-provider-select");
+      if (select) {
+        select.addEventListener("change", () => applySummaryProviderSelection(select.value));
+      }
+    }
+
+    function markSummaryProviderChanged() {
+      const field = document.querySelector('[name="summary_provider_changed"]');
+      if (field) field.value = "true";
+    }
+
     function fillSelect(name, items) {
       const select = document.querySelector(`[name="${name}"]`);
       select.innerHTML = "";
@@ -2087,6 +2575,45 @@ def _render_index() -> str:
         if (selectedId && item.id === selectedId) option.selected = true;
         select.appendChild(option);
       }
+    }
+
+    function renderSummaryProviders(payload) {
+      const select = document.getElementById("summary-provider-select");
+      if (!select) return;
+      select.innerHTML = '<option value="">手动填写</option>';
+      for (const item of payload.items || []) {
+        const option = document.createElement("option");
+        option.value = item.id;
+        option.textContent = `${item.name || item.id}${item.has_api_key ? "" : "（未填 key）"}`;
+        if (payload.selected_id && item.id === payload.selected_id) option.selected = true;
+        select.appendChild(option);
+      }
+    }
+
+    function applySelectedSummaryProvider(payload) {
+      if (payload && payload.selected_id) applySummaryProviderSelection(payload.selected_id);
+    }
+
+    function applySummaryProviderSelection(providerId) {
+      const providers = ((state.bootstrap || {}).options || {}).summary_providers || { items: [] };
+      const provider = (providers.items || []).find((item) => item.id === providerId);
+      const idField = document.querySelector('[name="summary_provider_id"]');
+      const nameField = document.querySelector('[name="summary_provider_name"]');
+      if (!provider) {
+        if (idField) idField.value = "";
+        if (nameField) nameField.value = "";
+        return;
+      }
+      if (idField) idField.value = provider.id || "";
+      if (nameField) nameField.value = provider.name || "";
+      const label = document.querySelector('[name="summary_provider_label"]');
+      const base = document.querySelector('[name="summary_api_base"]');
+      const model = document.querySelector('[name="summary_model"]');
+      if (label) label.value = provider.name || "";
+      if (base) base.value = provider.base_url || "";
+      if (model) model.value = provider.model || "";
+      const changedField = document.querySelector('[name="summary_provider_changed"]');
+      if (changedField) changedField.value = "";
     }
 
     function applyDefaults(defaults) {
@@ -2169,10 +2696,17 @@ def _render_index() -> str:
     }
 
     async function refreshHistory() {
-      const response = await fetch("/api/jobs");
+      const params = new URLSearchParams({
+        page: String(state.history.page || 1),
+        page_size: String(state.history.pageSize || 10),
+      });
+      const query = String(state.history.query || "").trim();
+      if (query) params.set("q", query);
+      const response = await fetch(`/api/jobs?${params.toString()}`);
       const payload = await response.json();
-      renderStats(buildStats(payload.jobs || []));
+      renderStats(payload.stats || buildStats(payload.jobs || []));
       state.jobs = payload.jobs || [];
+      applyHistoryPagination(payload.pagination || {});
       pruneSelectedJobs();
       renderHistory(state.jobs);
     }
@@ -2202,18 +2736,65 @@ def _render_index() -> str:
       return stats;
     }
 
+    function applyHistoryPagination(pagination) {
+      state.history.page = Number(pagination.page || state.history.page || 1);
+      state.history.pageSize = Number(pagination.page_size || state.history.pageSize || 10);
+      state.history.total = Number(pagination.total || 0);
+      state.history.totalPages = Math.max(1, Number(pagination.total_pages || 1));
+      state.history.query = String(pagination.query ?? state.history.query ?? "");
+      const pageSize = document.getElementById("history-page-size");
+      if (pageSize) pageSize.value = String(state.history.pageSize);
+    }
+
+    function renderHistoryPagination() {
+      const page = Math.max(1, Number(state.history.page || 1));
+      const totalPages = Math.max(1, Number(state.history.totalPages || 1));
+      const total = Number(state.history.total || 0);
+      const pageSize = Math.max(1, Number(state.history.pageSize || 10));
+      const start = total ? ((page - 1) * pageSize) + 1 : 0;
+      const end = Math.min(total, page * pageSize);
+      const info = document.getElementById("history-page-info");
+      if (info) info.textContent = total ? `第 ${page} / ${totalPages} 页 · ${start}-${end} / ${total}` : "第 1 / 1 页 · 0 条";
+      const prev = document.getElementById("history-prev-page");
+      const next = document.getElementById("history-next-page");
+      if (prev) prev.disabled = page <= 1;
+      if (next) next.disabled = page >= totalPages;
+    }
+
+    function onHistorySearchInput(event) {
+      state.history.query = String(event.target.value || "").trim();
+      state.history.page = 1;
+      window.clearTimeout(state.historySearchTimer);
+      state.historySearchTimer = window.setTimeout(() => refreshHistory(), 250);
+    }
+
+    function onHistoryPageSizeChange(event) {
+      state.history.pageSize = Number(event.target.value || 10);
+      state.history.page = 1;
+      refreshHistory();
+    }
+
+    function changeHistoryPage(delta) {
+      const totalPages = Math.max(1, Number(state.history.totalPages || 1));
+      const nextPage = Math.min(totalPages, Math.max(1, Number(state.history.page || 1) + delta));
+      if (nextPage === state.history.page) return;
+      state.history.page = nextPage;
+      refreshHistory();
+    }
+
     function renderHistory(jobs) {
       const container = document.getElementById("job-history");
       const count = document.getElementById("history-count");
-      const filteredJobs = getFilteredJobs(jobs);
-      count.textContent = `${filteredJobs.length} 条`;
-      updateSelectionCount(filteredJobs);
+      const visibleJobs = Array.isArray(jobs) ? jobs : [];
+      count.textContent = `${Number(state.history.total || visibleJobs.length)} 条`;
+      updateSelectionCount(visibleJobs);
+      renderHistoryPagination();
       container.innerHTML = "";
-      if (!filteredJobs.length) {
+      if (!visibleJobs.length) {
         container.innerHTML = '<div class="muted">暂无历史任务。</div>';
         return;
       }
-      for (const job of filteredJobs) {
+      for (const job of visibleJobs) {
         const exportable = isJobExportable(job);
         const checked = state.selectedJobIds.has(job.job_id);
         const item = document.createElement("div");
@@ -2337,10 +2918,9 @@ def _render_index() -> str:
 
     function persistForm() {
       const form = document.getElementById("quickread-form");
-      const sensitiveFields = new Set(["bili_cookie", "sessdata", "summary_api_key"]);
       const data = {};
       for (const element of form.elements) {
-        if (!element.name || element.type === "file" || sensitiveFields.has(element.name)) continue;
+        if (!element.name || element.type === "file" || storageIgnoredFields.has(element.name)) continue;
         data[element.name] = element.value;
       }
       localStorage.setItem(storageKey, JSON.stringify(data));
@@ -2351,9 +2931,8 @@ def _render_index() -> str:
       if (!text) return;
       try {
         const data = JSON.parse(text);
-        const sensitiveFields = new Set(["bili_cookie", "sessdata", "summary_api_key"]);
         for (const [key, value] of Object.entries(data)) {
-          if (sensitiveFields.has(key)) continue;
+          if (storageIgnoredFields.has(key)) continue;
           const field = document.querySelector(`[name="${key}"]`);
           if (field && value !== null && value !== undefined && value !== "") {
             field.value = value;
@@ -2527,33 +3106,61 @@ def _render_index() -> str:
       });
     }
 
-    async function saveDefaultSummaryOpenAi() {
+    async function saveSummaryProvider() {
       const formData = new FormData();
-      for (const name of [
-        "summary_api_base",
-        "summary_api_key",
-        "summary_model",
-      ]) {
-        const field = document.querySelector(`[name="${name}"]`);
-        formData.set(name, field ? field.value : "");
-      }
-      const response = await fetch("/api/preferences/summary-openai", { method: "POST", body: formData });
+      const providerId = document.querySelector('[name="summary_provider_id"]')?.value || "";
+      const providerName = document.querySelector('[name="summary_provider_label"]')?.value || "";
+      formData.set("provider_id", providerId);
+      formData.set("name", providerName);
+      formData.set("base_url", document.querySelector('[name="summary_api_base"]')?.value || "");
+      formData.set("api_key", document.querySelector('[name="summary_api_key"]')?.value || "");
+      formData.set("model", document.querySelector('[name="summary_model"]')?.value || "");
+      formData.set("select", "true");
+      const response = await fetch("/api/preferences/summary-providers", { method: "POST", body: formData });
       const payload = await response.json();
       if (!response.ok || !payload.ok) {
-        setFormMessage(payload.detail || payload.error || "保存默认总结/矫正 AI 配置失败", true);
+        setFormMessage(payload.detail || payload.error || "保存 AI Provider 失败", true);
         return;
       }
+      state.bootstrap.options.summary_providers = { selected_id: payload.selected_id, items: payload.items || [] };
+      renderSummaryProviders(state.bootstrap.options.summary_providers);
+      applySelectedSummaryProvider(state.bootstrap.options.summary_providers);
       persistForm();
-      setFormMessage("默认总结/矫正 AI 配置已保存");
+      const changedField = document.querySelector('[name="summary_provider_changed"]');
+      if (changedField) changedField.value = "";
+      setFormMessage("AI Provider 已保存并设为当前使用");
+    }
+
+    async function selectSummaryProvider() {
+      const select = document.getElementById("summary-provider-select");
+      const providerId = select ? String(select.value || "").trim() : "";
+      if (!providerId) {
+        setFormMessage("请选择一个 Provider。", true);
+        return;
+      }
+      const formData = new FormData();
+      formData.set("provider_id", providerId);
+      const response = await fetch("/api/preferences/summary-providers/select", { method: "POST", body: formData });
+      const payload = await response.json();
+      if (!response.ok || !payload.ok) {
+        setFormMessage(payload.detail || payload.error || "切换 AI Provider 失败", true);
+        return;
+      }
+      state.bootstrap.options.summary_providers.selected_id = payload.selected_id;
+      applySummaryProviderSelection(payload.selected_id);
+      setFormMessage(`当前 AI Provider：${payload.selected?.name || payload.selected_id}`);
     }
 
     async function testSummaryOpenAi() {
       const button = document.getElementById("test-summary-openai-btn");
       const messageNode = document.getElementById("summary-openai-diagnostic");
       const formData = collectFields([
+        "summary_provider_id",
+        "summary_provider_name",
         "summary_api_base",
         "summary_api_key",
         "summary_model",
+        "summary_provider_changed",
       ]);
       await runProviderDiagnostic({
         url: "/api/diagnostics/summary-openai",
@@ -2733,11 +3340,7 @@ def _render_index() -> str:
     }
 
     function getFilteredJobs(jobs) {
-      const keyword = String(document.getElementById("history-filter").value || "").trim().toLowerCase();
-      return !keyword ? jobs : jobs.filter((job) => {
-        const text = [job.title, job.project_name, job.source, job.status].filter(Boolean).join(" ").toLowerCase();
-        return text.includes(keyword);
-      });
+      return Array.isArray(jobs) ? jobs : [];
     }
 
     function isJobExportable(job) {
@@ -2750,7 +3353,7 @@ def _render_index() -> str:
       } else {
         state.selectedJobIds.delete(jobId);
       }
-      updateSelectionCount(getFilteredJobs(state.jobs));
+      updateSelectionCount(state.jobs);
     }
 
     function pruneSelectedJobs() {
@@ -2765,7 +3368,7 @@ def _render_index() -> str:
     }
 
     function selectVisibleJobs() {
-      const filteredJobs = getFilteredJobs(state.jobs).filter(isJobExportable);
+      const filteredJobs = state.jobs.filter(isJobExportable);
       for (const job of filteredJobs) {
         state.selectedJobIds.add(job.job_id);
       }
@@ -3161,9 +3764,7 @@ def _build_worker_env(settings: Settings, values: dict[str, Any]) -> dict[str, s
     for name, value in {
         "VIVID_WORKER_BILI_COOKIE": _text_or_none(values.get("bili_cookie")) or settings.bili_cookie,
         "VIVID_WORKER_SESSDATA": _text_or_none(values.get("sessdata")) or settings.sessdata,
-        "VIVID_WORKER_SUMMARY_API_KEY": (
-            _text_or_none(values.get("summary_api_key")) or settings.siliconflow_api_key
-        ),
+        "VIVID_WORKER_SUMMARY_API_KEY": _worker_summary_api_key(settings, values),
         "VIVID_WORKER_VISION_API_KEY": (
             _text_or_none(values.get("vision_api_key")) or settings.vision_api_key
         ),
@@ -3174,6 +3775,19 @@ def _build_worker_env(settings: Settings, values: dict[str, Any]) -> dict[str, s
         else:
             env.pop(name, None)
     return env
+
+
+def _worker_summary_api_key(settings: Settings, values: dict[str, Any]) -> str | None:
+    explicit_key = _text_or_none(values.get("summary_api_key"))
+    if explicit_key:
+        return explicit_key
+    if _text_or_none(values.get("summary_provider_id")):
+        provider = _find_summary_provider(settings, _text_or_none(values.get("summary_provider_id")) or "")
+        if provider and provider.api_key:
+            return provider.api_key
+    if _summary_openai_has_any_value(values):
+        return None
+    return settings.siliconflow_api_key
 
 
 def _jsonable_worker_value(value: Any) -> Any:
@@ -3198,14 +3812,23 @@ def _start_worker_process(
     stderr_path: Path,
     env: dict[str, str],
 ) -> subprocess.Popen:
-    command = [
-        sys.executable,
-        "-m",
-        "app.web_worker",
-        str(input_path),
-        str(events_path),
-        str(result_path),
-    ]
+    if getattr(sys, "frozen", False):
+        command = [
+            sys.executable,
+            "--worker",
+            str(input_path),
+            str(events_path),
+            str(result_path),
+        ]
+    else:
+        command = [
+            sys.executable,
+            "-m",
+            "app.web_worker",
+            str(input_path),
+            str(events_path),
+            str(result_path),
+        ]
     kwargs: dict[str, Any] = {
         "cwd": str(settings.repo_root),
     }
@@ -3415,7 +4038,223 @@ def save_preferred_summary_openai(settings: Settings, summary_payload: dict[str,
         for key, value in summary_payload.items()
         if value not in {None, ""}
     }
+    provider = ManagedSummaryProvider(
+        id=_summary_provider_id(_text_or_none(summary_payload.get("summary_provider_id")) or "manual"),
+        name=_text_or_none(summary_payload.get("summary_provider_name")) or "Manual provider",
+        base_url=_text_or_none(summary_payload.get("summary_api_base")) or "",
+        model=_text_or_none(summary_payload.get("summary_model")) or "",
+        api_key=_text_or_none(summary_payload.get("summary_api_key")) or "",
+    )
+    if provider.base_url and provider.model:
+        provider = _merge_existing_summary_provider_secret(payload, provider)
+        _set_summary_provider_payload(payload, provider)
+        payload["selected_summary_provider_id"] = provider.id
+        payload["default_summary_openai"] = _summary_values_from_provider(provider)
     save_web_preferences(settings, payload)
+
+
+def summary_provider_preferences_payload(settings: Settings) -> dict[str, Any]:
+    selected_id = _selected_summary_provider_id(settings)
+    providers = [provider.to_payload() for provider in load_managed_summary_providers(settings)]
+    return {
+        "selected_id": selected_id,
+        "items": providers,
+    }
+
+
+def load_managed_summary_providers(settings: Settings) -> list[ManagedSummaryProvider]:
+    payload = load_web_preferences(settings)
+    providers: list[ManagedSummaryProvider] = []
+    seen: set[str] = set()
+    for item in _preference_summary_provider_items(payload):
+        provider = _managed_summary_provider_from_payload(item, source="preference")
+        if provider and provider.id not in seen:
+            providers.append(provider)
+            seen.add(provider.id)
+    store = load_summary_provider_store(settings.summary_providers_path)
+    for item in store.providers:
+        if item.id in seen:
+            continue
+        providers.append(
+            ManagedSummaryProvider(
+                id=item.id,
+                name=item.name,
+                base_url=item.base_url,
+                model=item.model,
+                api_key=os.environ.get(item.api_key_env) or "",
+                enabled=item.enabled,
+                source="config",
+            )
+        )
+        seen.add(item.id)
+    legacy_provider = _legacy_summary_provider(settings)
+    if legacy_provider and legacy_provider.id not in seen:
+        providers.append(legacy_provider)
+    return providers
+
+
+def save_managed_summary_provider(
+    settings: Settings,
+    provider: ManagedSummaryProvider,
+    *,
+    select: bool = False,
+) -> None:
+    payload = load_web_preferences(settings)
+    provider = _merge_existing_summary_provider_secret(payload, provider)
+    _set_summary_provider_payload(payload, provider)
+    if select:
+        payload["selected_summary_provider_id"] = provider.id
+        payload["default_summary_openai"] = _summary_values_from_provider(provider)
+    save_web_preferences(settings, payload)
+
+
+def select_managed_summary_provider(settings: Settings, provider_id: str) -> ManagedSummaryProvider | None:
+    provider = _find_summary_provider(settings, provider_id)
+    if not provider:
+        return None
+    payload = load_web_preferences(settings)
+    payload["selected_summary_provider_id"] = provider.id
+    payload["default_summary_openai"] = _summary_values_from_provider(provider)
+    save_web_preferences(settings, payload)
+    return provider
+
+
+def delete_managed_summary_provider(settings: Settings, provider_id: str) -> bool:
+    payload = load_web_preferences(settings)
+    items = _preference_summary_provider_items(payload)
+    kept = [item for item in items if _text_or_none(item.get("id")) != provider_id]
+    if len(kept) == len(items):
+        return False
+    payload["summary_providers"] = kept
+    if _text_or_none(payload.get("selected_summary_provider_id")) == provider_id:
+        payload.pop("selected_summary_provider_id", None)
+        payload.pop("default_summary_openai", None)
+    save_web_preferences(settings, payload)
+    return True
+
+
+def _selected_managed_summary_provider(settings: Settings) -> ManagedSummaryProvider | None:
+    selected_id = _selected_summary_provider_id(settings)
+    if selected_id:
+        provider = _find_summary_provider(settings, selected_id)
+        if provider and provider.enabled:
+            return provider
+    return None
+
+
+def _find_summary_provider(settings: Settings, provider_id: str) -> ManagedSummaryProvider | None:
+    for provider in load_managed_summary_providers(settings):
+        if provider.id == provider_id and provider.enabled:
+            return provider
+    return None
+
+
+def _selected_summary_provider_id(settings: Settings) -> str | None:
+    payload = load_web_preferences(settings)
+    selected_id = _text_or_none(payload.get("selected_summary_provider_id"))
+    if selected_id:
+        return selected_id
+    preferred = load_preferred_summary_openai(settings)
+    return _text_or_none(preferred.get("summary_provider_id"))
+
+
+def _preference_summary_provider_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    items = payload.get("summary_providers")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _set_summary_provider_payload(payload: dict[str, Any], provider: ManagedSummaryProvider) -> None:
+    items = [
+        item
+        for item in _preference_summary_provider_items(payload)
+        if _text_or_none(item.get("id")) != provider.id
+    ]
+    items.append(provider.to_payload(include_secret=True))
+    payload["summary_providers"] = items
+
+
+def _merge_existing_summary_provider_secret(
+    payload: dict[str, Any],
+    provider: ManagedSummaryProvider,
+) -> ManagedSummaryProvider:
+    if provider.api_key:
+        return provider
+    for item in _preference_summary_provider_items(payload):
+        if _text_or_none(item.get("id")) != provider.id:
+            continue
+        api_key = _text_or_none(item.get("api_key"))
+        if api_key:
+            return replace(provider, api_key=api_key)
+    return provider
+
+
+def _managed_summary_provider_from_payload(
+    payload: dict[str, Any],
+    *,
+    source: str,
+) -> ManagedSummaryProvider | None:
+    provider_id = _text_or_none(payload.get("id"))
+    name = _text_or_none(payload.get("name")) or provider_id
+    base_url = _text_or_none(payload.get("base_url"))
+    model = _text_or_none(payload.get("model"))
+    if not provider_id or not name or not base_url or not model:
+        return None
+    return ManagedSummaryProvider(
+        id=provider_id,
+        name=name,
+        base_url=base_url,
+        model=model,
+        api_key=_text_or_none(payload.get("api_key")) or "",
+        enabled=not (payload.get("enabled") is False),
+        source=source,
+    )
+
+
+def _legacy_summary_provider(settings: Settings) -> ManagedSummaryProvider | None:
+    if not settings.siliconflow_api_key or not settings.siliconflow_model:
+        return None
+    return ManagedSummaryProvider(
+        id="siliconflow-env",
+        name="SiliconFlow 环境变量",
+        base_url=settings.siliconflow_base_url,
+        model=settings.siliconflow_model,
+        api_key=settings.siliconflow_api_key,
+        source="env",
+    )
+
+
+def _summary_provider_id(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip().lower()).strip("-")
+    return slug or uuid4().hex[:8]
+
+
+def _validate_managed_summary_provider(provider: ManagedSummaryProvider) -> None:
+    if not provider.name:
+        raise HTTPException(status_code=400, detail="name is required")
+    if not provider.base_url:
+        raise HTTPException(status_code=400, detail="base_url is required")
+    if not provider.model:
+        raise HTTPException(status_code=400, detail="model is required")
+
+
+def _summary_values_from_provider(provider: ManagedSummaryProvider) -> dict[str, str]:
+    return {
+        "summary_provider_id": provider.id,
+        "summary_provider_name": provider.name,
+        "summary_api_base": provider.base_url,
+        "summary_api_key": provider.api_key,
+        "summary_model": provider.model,
+    }
+
+
+def _clean_summary_openai_values(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "summary_provider_id": _clean_form_value(payload.get("summary_provider_id")),
+        "summary_provider_name": _clean_form_value(payload.get("summary_provider_name")),
+        "summary_api_base": _clean_form_value(payload.get("summary_api_base")),
+        "summary_api_key": _clean_form_value(payload.get("summary_api_key")),
+        "summary_model": _clean_form_value(payload.get("summary_model")),
+    }
 
 
 def _serialize_preference_path(settings: Settings, path: Path) -> str:

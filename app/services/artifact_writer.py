@@ -8,6 +8,7 @@ from ..models.calibration import CalibrationResult
 from ..models.source import SourceInfo
 from ..models.summary import SummaryResult
 from ..models.transcript import TranscriptResult
+from ..utils.article_formatting import format_calibrated_article
 from .diagnostics import build_error_summary, extract_failure_chain
 from .run_state import checkpoint_path
 from .vector_source_writer import write_vector_source_bundle
@@ -49,8 +50,8 @@ def save_artifacts(
     _write_text(bundle.quickread_markdown, rendered.rstrip() + "\n")
     _write_text(bundle.transcript_text, transcript.text.rstrip() + "\n")
     if calibration is not None:
-        _write_text(bundle.calibrated_cn_markdown, calibration.cn_text.rstrip() + "\n")
-        _write_text(bundle.calibrated_en_markdown, calibration.en_text.rstrip() + "\n")
+        _write_text(bundle.calibrated_cn_markdown, format_calibrated_article(calibration.cn_text, language="zh") + "\n")
+        _write_text(bundle.calibrated_en_markdown, format_calibrated_article(calibration.en_text, language="en") + "\n")
     _write_text(
         bundle.summary_markdown,
         "\n".join(

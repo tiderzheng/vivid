@@ -149,10 +149,10 @@ def _process_exists(pid: int) -> bool:
 
 
 def _windows_process_exists(pid: int) -> bool:
+    """Check liveness without os.kill: on Windows signal 0 means CTRL_C_EVENT."""
     import ctypes
     from ctypes import wintypes
 
-    # Signal 0 is CTRL_C_EVENT on Windows, so inspect a process handle instead.
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE

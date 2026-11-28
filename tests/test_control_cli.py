@@ -124,6 +124,9 @@ def test_build_doctor_payload_reports_faster_whisper_and_helpers(tmp_path, monke
     assert payload["checks"]["torchaudio"]["required"] is True
     assert payload["checks"]["bili_helper"]["exists"] is True
     assert payload["checks"]["douyin_helper"]["exists"] is True
+    assert payload["checks"]["douyin_browser"]["available"] is True
+    assert payload["checks"]["douyin_browser"]["playwright"] is True
+    assert payload["checks"]["douyin_browser"]["required"] is True
 
 
 def test_build_doctor_payload_treats_node_and_opencv_as_optional(tmp_path, monkeypatch):

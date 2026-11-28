@@ -5,7 +5,7 @@ from pathlib import Path
 from app.models.runtime import RuntimeOptions
 from app.models.summary import SummaryResult
 from app.models.transcript import TranscriptResult
-from app.pipeline.orchestrator import run_quickread
+from app.pipeline.orchestrator import _maybe_promote_douyin_summary_title, run_quickread
 from app.services.run_state import load_run_state
 from app.services.run_state import save_run_state
 
@@ -610,3 +610,35 @@ def test_orchestrator_uses_summary_title_for_douyin_fallback(tmp_path, monkeypat
     assert result.artifacts.workdir.name == "AI 总结标题"
     assert checkpoint["title"] == "AI 总结标题"
     assert checkpoint["workdir"] == str(result.artifacts.workdir)
+
+
+def test_orchestrator_keeps_media_title_for_rule_based_douyin_summary(tmp_path):
+    workdir = tmp_path / "你需要黄毛思维"
+    media_path = workdir / "media" / "douyin" / "你需要黄毛思维 .mp4"
+    media_path.parent.mkdir(parents=True)
+    media_path.write_bytes(b"video")
+    transcript = TranscriptResult(
+        text="没有标点的转录" * 100,
+        acquisition_method="Internal Whisper paraformer-zh",
+        media_path=media_path,
+    )
+
+    resolved_workdir, resolved_title = _maybe_promote_douyin_summary_title(
+        workdir=workdir,
+        data_dir=tmp_path,
+        title="你需要黄毛思维",
+        platform="douyin",
+        using_douyin_fallback_title=True,
+        summary=SummaryResult(
+            title="没有标点的转录" * 20,
+            overview="fallback",
+            core_points=["fallback"],
+            provider="rule-based fallback",
+        ),
+        transcript=transcript,
+        source_value="https://v.douyin.com/demo/",
+        callback=None,
+    )
+
+    assert resolved_workdir == workdir
+    assert resolved_title == "你需要黄毛思维"

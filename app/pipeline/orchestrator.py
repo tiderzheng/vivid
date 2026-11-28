@@ -427,6 +427,12 @@ def _maybe_promote_douyin_summary_title(
 ) -> tuple[Path, str]:
     if platform != "douyin" or not using_douyin_fallback_title:
         return workdir, title
+    # The deterministic fallback uses the first transcript sentence as its
+    # title.  For punctuation-free ASR output that can be a long transcript
+    # fragment, which is worse than the useful title inferred from the media
+    # filename.  Only a real summary provider should replace that title.
+    if summary.provider == "rule-based fallback":
+        return workdir, title
     summary_title = sanitize_name(summary.one_line, fallback=title)
     if not summary_title or summary_title == title:
         return workdir, title

@@ -339,6 +339,40 @@ def test_bilibili_helper_retries_signed_request_without_wbi_on_http_412():
     assert calls[1] == {"bvid": "BV1x", "cid": 1}
 
 
+def test_bilibili_helper_retries_http_412_without_environment_proxy():
+    helper = _load_bilibili_helper()
+    client = object.__new__(helper.C)
+    calls = []
+
+    class DummyResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                response = helper.requests.Response()
+                response.status_code = self.status_code
+                raise helper.requests.HTTPError(response=response)
+
+    class DummySession:
+        trust_env = True
+
+        def request(self, method, url, **kwargs):
+            calls.append((method, url, self.trust_env))
+            return DummyResponse(412 if self.trust_env else 200)
+
+    client.s = DummySession()
+
+    response = client.r("GET", "https://api.bilibili.com/x/web-interface/view")
+
+    assert response.status_code == 200
+    assert calls == [
+        ("GET", "https://api.bilibili.com/x/web-interface/view", True),
+        ("GET", "https://api.bilibili.com/x/web-interface/view", False),
+    ]
+    assert client.s.trust_env is False
+
+
 def test_bilibili_helper_falls_back_to_legacy_playurl_on_http_412():
     helper = _load_bilibili_helper()
     calls = []
@@ -483,10 +517,8 @@ def test_bilibili_helper_skips_invalid_cdn_text_response(tmp_path):
     class FakeClient:
         def r(self, method, url, **kwargs):
             calls.append((method, url))
-            if method == "HEAD" and "bad" in url:
-                return DummyResponse(b"", {"Content-Type": "text/plain", "Content-Length": "512"})
-            if method == "HEAD" and "good" in url:
-                return DummyResponse(b"", {"Content-Type": "video/mp4", "Content-Length": "20480"})
+            if method == "GET" and "bad" in url:
+                return DummyResponse(b"error", {"Content-Type": "text/plain", "Content-Length": "512"})
             if method == "GET" and "good" in url:
                 return DummyResponse(b"video-bytes", {"Content-Type": "video/mp4"})
             raise AssertionError(f"unexpected request: {method} {url}")
@@ -496,7 +528,7 @@ def test_bilibili_helper_skips_invalid_cdn_text_response(tmp_path):
     helper.dl(FakeClient(), ["https://cdn.example/bad", "https://cdn.example/good"], out, "https://ref", "video")
 
     assert out.read_bytes() == b"video-bytes"
-    assert ("GET", "https://cdn.example/bad") not in calls
+    assert ("GET", "https://cdn.example/bad") in calls
 
 
 def test_bilibili_helper_falls_back_to_head_unknown_urls_when_validated_mirror_fails(tmp_path):
@@ -520,14 +552,10 @@ def test_bilibili_helper_falls_back_to_head_unknown_urls_when_validated_mirror_f
     class FakeClient:
         def r(self, method, url, **kwargs):
             calls.append((method, url))
-            if method == "HEAD" and "unknown" in url:
-                raise RuntimeError("HEAD unavailable")
-            if method == "HEAD" and "valid" in url:
-                return DummyResponse(b"", {"Content-Type": "video/mp4", "Content-Length": "20480"})
-            if method == "GET" and "valid" in url:
-                raise RuntimeError("validated mirror failed")
             if method == "GET" and "unknown" in url:
                 return DummyResponse(b"fallback-bytes", {"Content-Type": "video/mp4"})
+            if method == "GET" and "valid" in url:
+                raise RuntimeError("validated mirror failed")
             raise AssertionError(f"unexpected request: {method} {url}")
 
     out = tmp_path / "video.m4s"
@@ -535,8 +563,8 @@ def test_bilibili_helper_falls_back_to_head_unknown_urls_when_validated_mirror_f
     helper.dl(FakeClient(), ["https://cdn.example/unknown", "https://cdn.example/valid"], out, "https://ref", "video")
 
     assert out.read_bytes() == b"fallback-bytes"
-    assert ("GET", "https://cdn.example/valid") in calls
     assert ("GET", "https://cdn.example/unknown") in calls
+    assert ("GET", "https://cdn.example/valid") not in calls
 
 
 def test_bilibili_helper_uses_range_probe_when_head_is_unavailable():
@@ -595,10 +623,20 @@ def test_bilibili_helper_resolves_cookie_from_new_flag_and_env(monkeypatch):
     assert sessdata == "env-sessdata"
 
 
+def _disable_browser_detail(monkeypatch):
+    """Make the browser detail path unavailable so helper/yt-dlp paths are exercised."""
+
+    def _fail(*args, **kwargs):
+        raise VividError("browser detail disabled in tests")
+
+    monkeypatch.setattr("app.adapters.douyin.fetch_video_info", _fail)
+
+
 def test_douyin_adapter_calls_helper(tmp_path, monkeypatch):
     target = tmp_path / "media" / "douyin" / "123.mp4"
     helper = tmp_path / "douyin.js"
     helper.write_text("// helper", encoding="utf-8")
+    _disable_browser_detail(monkeypatch)
     monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "C:/Program Files/nodejs/node.exe")
     captured = {}
 
@@ -618,6 +656,93 @@ def test_douyin_adapter_calls_helper(tmp_path, monkeypatch):
     assert captured["command"][2] == "download"
 
 
+def test_douyin_adapter_normalizes_pasted_share_text(tmp_path, monkeypatch):
+    target = tmp_path / "media" / "douyin" / "123.mp4"
+    helper = tmp_path / "douyin.js"
+    helper.write_text("// helper", encoding="utf-8")
+    _disable_browser_detail(monkeypatch)
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "node")
+    captured = {}
+
+    def fake_run(command, cwd=None, retries=1):
+        captured["command"] = command
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("ok", encoding="utf-8")
+
+    monkeypatch.setattr("app.adapters.douyin.run_command", fake_run)
+
+    source = "分享文案 https://v.douyin.com/abc/ 复制此链接，打开Dou音搜索"
+    result = DouyinAdapter(helper).download_media(source, tmp_path)
+
+    assert result == target
+    assert captured["command"][3] == "https://v.douyin.com/abc/"
+
+
+def test_douyin_adapter_falls_back_to_ytdlp(tmp_path, monkeypatch):
+    from app.services.douyin_cookie_store import DouyinBrowserSession
+
+    helper = tmp_path / "douyin.js"
+    helper.write_text("// helper", encoding="utf-8")
+    _disable_browser_detail(monkeypatch)
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "node")
+
+    def fail_helper(*args, **kwargs):
+        raise VividError("old parser failed")
+
+    target = tmp_path / "media" / "douyin" / "fallback.mp4"
+    monkeypatch.setattr("app.adapters.douyin.run_command", fail_helper)
+    monkeypatch.setattr("app.adapters.douyin.load_douyin_cookies", lambda: {})
+    monkeypatch.setattr(
+        "app.adapters.douyin.create_anonymous_douyin_session",
+        lambda source: DouyinBrowserSession(
+            cookies={"ttwid": "fresh", "odin_tt": "anonymous"},
+            user_agent="browser-agent",
+        ),
+    )
+
+    class FakeYtDlp:
+        def download_media(self, source, workdir, **kwargs):
+            assert source == "https://v.douyin.com/abc/"
+            assert kwargs["subdir"] == "douyin"
+            assert "ttwid=fresh" in kwargs["cookie"]
+            assert kwargs["http_headers"]["User-Agent"] == "browser-agent"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("ok", encoding="utf-8")
+            return target
+
+    monkeypatch.setattr("app.adapters.douyin.YtDlpAdapter", FakeYtDlp)
+
+    assert DouyinAdapter(helper).download_media(
+        "文案 [https://v.douyin.com/abc/](https://v.douyin.com/abc/) 复制",
+        tmp_path,
+    ) == target
+
+
+def test_douyin_browser_profile_fallback_requires_explicit_override():
+    from app.adapters.douyin import _browser_override
+
+    assert _browser_override(None) is None
+    assert _browser_override("") is None
+    assert _browser_override(" Firefox ") == "firefox"
+
+
+def test_douyin_cookie_store_roundtrip(tmp_path, monkeypatch):
+    from app.services.douyin_cookie_store import cookie_header, load_douyin_cookies, save_douyin_cookies
+
+    path = tmp_path / "douyin_cookie.json"
+    monkeypatch.setenv("VIVID_DOUYIN_COOKIE_FILE", str(path))
+    save_douyin_cookies(
+        {
+            "ttwid": "tt",
+            "odin_tt": "odin",
+            "passport_csrf_token": "csrf",
+            "msToken": "ms",
+        }
+    )
+    assert load_douyin_cookies()["msToken"] == "ms"
+    assert "ttwid=tt" in (cookie_header() or "")
+
+
 def test_douyin_title_fetch_requires_node(tmp_path, monkeypatch):
     helper = tmp_path / "douyin.js"
     helper.write_text("// helper", encoding="utf-8")
@@ -626,7 +751,7 @@ def test_douyin_title_fetch_requires_node(tmp_path, monkeypatch):
     adapter = DouyinAdapter(helper)
 
     try:
-        adapter.get_video_title("https://v.douyin.com/abc/")
+        adapter._title_from_helper("https://v.douyin.com/abc/")
     except VividError as exc:
         assert "node" in str(exc).lower()
         assert "title fetch" in str(exc).lower()
@@ -649,12 +774,32 @@ def test_douyin_title_fetch_surfaces_helper_failure(tmp_path, monkeypatch):
     adapter = DouyinAdapter(helper)
 
     try:
-        adapter.get_video_title("https://v.douyin.com/abc/")
+        adapter._title_from_helper("https://v.douyin.com/abc/")
     except VividError as exc:
         assert "title fetch failed" in str(exc).lower()
         assert "node helper boom" in str(exc)
     else:
         raise AssertionError("non-zero title fetch should raise a detailed error")
+
+
+def test_douyin_title_fetch_handles_missing_stderr(tmp_path, monkeypatch):
+    helper = tmp_path / "douyin.js"
+    helper.write_text("// helper", encoding="utf-8")
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "node")
+
+    class DummyResult:
+        returncode = 1
+        stdout = None
+        stderr = None
+
+    monkeypatch.setattr("app.adapters.douyin.subprocess.run", lambda *args, **kwargs: DummyResult())
+
+    try:
+        DouyinAdapter(helper)._title_from_helper("https://v.douyin.com/abc/")
+    except VividError as exc:
+        assert "helper returned a non-zero exit code" in str(exc)
+    else:
+        raise AssertionError("missing helper output should still produce a VividError")
 
 
 def test_douyin_title_fetch_times_out_quickly(tmp_path, monkeypatch):
@@ -670,11 +815,99 @@ def test_douyin_title_fetch_times_out_quickly(tmp_path, monkeypatch):
     adapter = DouyinAdapter(helper)
 
     try:
-        adapter.get_video_title("https://v.douyin.com/abc/")
+        adapter._title_from_helper("https://v.douyin.com/abc/")
     except VividError as exc:
         assert "timed out after 8 seconds" in str(exc).lower()
     else:
         raise AssertionError("title fetch timeout should raise a dedicated timeout error")
+
+
+def test_douyin_adapter_prefers_browser_detail(tmp_path, monkeypatch):
+    from app.services.douyin_browser import DouyinVideoInfo
+
+    info = DouyinVideoInfo(
+        aweme_id="7685405371994253425",
+        title="假性自卑往往需要戳破虚假自信",
+        play_urls=["https://cdn.example/play.mp4"],
+        duration_ms=1_233_700,
+    )
+    monkeypatch.setattr("app.adapters.douyin.fetch_video_info", lambda source: info)
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "app.adapters.douyin.run_command",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("helper must not run")),
+    )
+
+    def fake_download(video_info, destination, timeout=60.0):
+        assert video_info is info
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text("mp4", encoding="utf-8")
+        return destination
+
+    monkeypatch.setattr("app.adapters.douyin.download_media_file", fake_download)
+
+    result = DouyinAdapter(tmp_path / "douyin.js").download_media(
+        "3.82 G@I.VY 复制此链接 https://v.douyin.com/Sb1ZPVVd7J8/ 打开抖音",
+        tmp_path,
+    )
+
+    assert result == tmp_path / "media" / "douyin" / "7685405371994253425.mp4"
+    assert result.read_text(encoding="utf-8") == "mp4"
+
+
+def test_douyin_adapter_uses_browser_title_first(tmp_path, monkeypatch):
+    from app.services.douyin_browser import DouyinVideoInfo
+
+    info = DouyinVideoInfo(aweme_id="123", title="浏览器标题", play_urls=["https://cdn/p.mp4"])
+    monkeypatch.setattr("app.adapters.douyin.fetch_video_info", lambda source: info)
+    monkeypatch.setattr(
+        "app.adapters.douyin.shutil.which",
+        lambda name: (_ for _ in ()).throw(AssertionError("node must not be used")),
+    )
+
+    assert DouyinAdapter(tmp_path / "douyin.js").get_video_title("https://v.douyin.com/abc/") == "浏览器标题"
+
+
+def test_douyin_adapter_falls_back_to_helper_when_browser_fails(tmp_path, monkeypatch):
+    target = tmp_path / "media" / "douyin" / "123.mp4"
+    helper = tmp_path / "douyin.js"
+    helper.write_text("// helper", encoding="utf-8")
+    _disable_browser_detail(monkeypatch)
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "node")
+
+    def fake_run(command, cwd=None, retries=1):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("ok", encoding="utf-8")
+
+    monkeypatch.setattr("app.adapters.douyin.run_command", fake_run)
+
+    assert DouyinAdapter(helper).download_media("https://v.douyin.com/abc/", tmp_path) == target
+
+
+def test_douyin_adapter_reports_every_failed_path(tmp_path, monkeypatch):
+    helper = tmp_path / "douyin.js"
+    helper.write_text("// helper", encoding="utf-8")
+    _disable_browser_detail(monkeypatch)
+    monkeypatch.setattr("app.adapters.douyin.shutil.which", lambda name: "node")
+    monkeypatch.setattr(
+        "app.adapters.douyin.run_command",
+        lambda *args, **kwargs: (_ for _ in ()).throw(VividError("helper parser broke")),
+    )
+    monkeypatch.setattr("app.adapters.douyin.load_douyin_cookies", lambda: {})
+    monkeypatch.setattr(
+        "app.adapters.douyin.create_anonymous_douyin_session",
+        lambda source: (_ for _ in ()).throw(VividError("no anonymous session")),
+    )
+
+    try:
+        DouyinAdapter(helper).download_media("https://v.douyin.com/abc/", tmp_path)
+    except VividError as exc:
+        message = str(exc)
+        assert "browser" in message
+        assert "helper parser broke" in message
+        assert "no anonymous session" in message
+    else:
+        raise AssertionError("exhausted fallbacks should raise a combined VividError")
 
 
 def test_ytdlp_extra_headers_are_converted():

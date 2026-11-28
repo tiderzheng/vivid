@@ -72,13 +72,16 @@ def build_summary_prompt_config(options: RuntimeOptions) -> SummaryPromptConfig:
 
 def build_summary_provider_configs(options: RuntimeOptions) -> list[SummaryProviderConfig]:
     store = load_summary_provider_store(options.summary_providers_path)
+    if options.summary_provider_override:
+        override_provider = _build_summary_provider_override(options, store.get_providers())
+        return [override_provider] if override_provider else []
     store_providers = store.get_providers()
     disabled_provider_ids = {item.id for item in store.providers if not item.enabled}
     resolved: list[SummaryProviderConfig] = []
     for item in store_providers:
         provider = _build_store_provider_config(item, options)
         if provider:
-            resolved.append(provider)
+            _append_provider(resolved, provider)
     if resolved:
         if (
             options.dashscope_api_key
@@ -97,6 +100,41 @@ def build_summary_provider_configs(options: RuntimeOptions) -> list[SummaryProvi
             )
         return resolved
     return _build_legacy_summary_provider_configs(options, disabled_provider_ids=disabled_provider_ids)
+
+
+def _build_summary_provider_override(
+    options: RuntimeOptions,
+    store_providers: list[SummaryProviderItem],
+) -> SummaryProviderConfig | None:
+    if not options.siliconflow_base_url or not options.siliconflow_model:
+        return None
+    return SummaryProviderConfig(
+        provider_id=options.summary_provider_id or "web-summary",
+        provider_name=options.summary_provider_name or "Web UI summary provider",
+        base_url=options.siliconflow_base_url,
+        model=options.siliconflow_model,
+        api_key=(
+            options.siliconflow_api_key
+            or _matching_store_provider_api_key(
+                store_providers,
+                base_url=options.siliconflow_base_url,
+                model=options.siliconflow_model,
+            )
+            or ""
+        ),
+    )
+
+
+def _matching_store_provider_api_key(
+    providers: list[SummaryProviderItem],
+    *,
+    base_url: str,
+    model: str,
+) -> str | None:
+    for provider in providers:
+        if provider.base_url == base_url and provider.model == model:
+            return _env_text(provider.api_key_env)
+    return None
 
 
 def _build_store_provider_config(
@@ -123,6 +161,17 @@ def _build_store_provider_config(
         model=model,
         api_key=api_key,
     )
+
+
+def _append_provider(
+    providers: list[SummaryProviderConfig],
+    provider: SummaryProviderConfig,
+) -> None:
+    signature = (provider.base_url, provider.model, provider.api_key)
+    for existing in providers:
+        if (existing.base_url, existing.model, existing.api_key) == signature:
+            return
+    providers.append(provider)
 
 
 def _provider_api_key(item: SummaryProviderItem, options: RuntimeOptions) -> str | None:

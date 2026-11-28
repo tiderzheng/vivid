@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,7 +77,11 @@ class Settings:
 
 
 def load_settings() -> Settings:
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parents[1]
+    )
     tools_root = repo_root.parent
     data_dir = Path(os.environ.get("VIVID_DATA_DIR", "data")).expanduser()
     whisper_root = (

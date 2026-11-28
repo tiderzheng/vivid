@@ -9,6 +9,7 @@ import requests
 
 from ...exceptions import VividError
 from ...services.dependency_bootstrap import ensure_opencv_dependency
+from ...utils.openai_compat import chat_response_content
 from ...utils.text import clean_transcript
 from .models import VisionRequestConfig
 
@@ -84,16 +85,19 @@ class OpenAIOCREngine:
         response = self.session.post(
             self._chat_url(),
             headers=headers,
-            json={"model": self.model, "messages": messages, "temperature": 0},
+            json={"model": self.model, "messages": messages, "temperature": 0, "stream": True},
             timeout=self.timeout,
+            stream=True,
         )
-        response.raise_for_status()
-        content = (response.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
-        if isinstance(content, list) and content and isinstance(content[0], dict):
-            return str(content[0].get("text", "")).strip()
-        if isinstance(content, str):
-            return content.strip()
-        return ""
+        try:
+            response.raise_for_status()
+            return chat_response_content(response)
+        except ValueError as exc:
+            raise VividError(f"OpenAI OCR returned {exc}") from exc
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
 
 
 class InternalVisionEngine:

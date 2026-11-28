@@ -302,7 +302,7 @@ def test_build_summary_provider_configs_falls_back_to_legacy_settings(tmp_path):
     assert resolved[1].api_key == "sk-ds"
 
 
-def test_build_summary_provider_configs_respects_store_order_with_runtime_siliconflow_key(tmp_path, monkeypatch):
+def test_build_summary_provider_configs_respects_store_order_without_override(tmp_path, monkeypatch):
     providers_path = tmp_path / "summary-providers.json"
     providers_path.write_text(
         json.dumps(
@@ -552,3 +552,297 @@ def test_build_summary_provider_configs_uses_store_model_for_runtime_siliconflow
     assert resolved[0].base_url == "https://store.example.com/v1/chat/completions"
     assert resolved[0].model == "store-model"
     assert resolved[0].api_key == "sk-runtime"
+
+
+def test_build_summary_provider_configs_keeps_key_only_override_on_store_provider(tmp_path, monkeypatch):
+    providers_path = tmp_path / "summary-providers.json"
+    providers_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "siliconflow",
+                        "name": "SiliconFlow",
+                        "base_url": "https://store.example.com/v1/chat/completions",
+                        "model": "store-model",
+                        "api_key_env": "SILICONFLOW_API_KEY",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+    options = RuntimeOptions(
+        source="https://example.com/video",
+        project_name="summary",
+        data_dir=tmp_path,
+        output_format="both",
+        whisper_model="base",
+        forced_platform=None,
+        ffmpeg_bin="ffmpeg",
+        whisper_root=None,
+        ears4_api="http://127.0.0.1:7860",
+        eyes_api="http://127.0.0.1:9531",
+        language="zh",
+        transcription_preset_id=None,
+        acquisition_mode="auto",
+        transcription_backend="auto",
+        transcription_device=None,
+        transcription_task=None,
+        transcription_extract_audio=None,
+        transcription_output_dir=None,
+        transcribe_timeout=30,
+        ocr_timeout=30,
+        llm_max_chars=8000,
+        siliconflow_api_key="sk-runtime",
+        dashscope_api_key=None,
+        siliconflow_base_url="https://api.siliconflow.cn/v1/chat/completions",
+        dashscope_base_url="https://example.com/ds",
+        siliconflow_model=None,
+        dashscope_model="model-b",
+        bili_script=tmp_path / "bili.py",
+        douyin_script=tmp_path / "douyin.js",
+        vision_api_config_id=None,
+        vision_backend="auto",
+        vision_api_base=None,
+        vision_api_path=None,
+        vision_api_key=None,
+        vision_model=None,
+        vision_timeout=None,
+        vision_prompt_id=None,
+        vision_prompt=None,
+        vision_system_prompt=None,
+        vision_sample_ms=900,
+        vision_min_duration_ms=1300,
+        vision_api_configs_path=tmp_path / "api-configs.json",
+        vision_prompts_path=tmp_path / "vision-prompts.json",
+        transcription_presets_path=tmp_path / "presets.json",
+        keep_files=True,
+        summary_providers_path=providers_path,
+        summary_provider_override=False,
+    )
+
+    resolved = build_summary_provider_configs(options)
+
+    assert len(resolved) == 1
+    assert resolved[0].provider_id == "siliconflow"
+    assert resolved[0].base_url == "https://store.example.com/v1/chat/completions"
+    assert resolved[0].model == "store-model"
+    assert resolved[0].api_key == "sk-runtime"
+
+
+def test_build_summary_provider_configs_uses_web_override_as_only_provider(tmp_path, monkeypatch):
+    providers_path = tmp_path / "summary-providers.json"
+    providers_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "siliconflow",
+                        "name": "SiliconFlow",
+                        "base_url": "https://store.example.com/v1/chat/completions",
+                        "model": "store-model",
+                        "api_key_env": "SILICONFLOW_API_KEY",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "sk-store")
+    options = RuntimeOptions(
+        source="https://example.com/video",
+        project_name="summary",
+        data_dir=tmp_path,
+        output_format="both",
+        whisper_model="base",
+        forced_platform=None,
+        ffmpeg_bin="ffmpeg",
+        whisper_root=None,
+        ears4_api="http://127.0.0.1:7860",
+        eyes_api="http://127.0.0.1:9531",
+        language="zh",
+        transcription_preset_id=None,
+        acquisition_mode="auto",
+        transcription_backend="auto",
+        transcription_device=None,
+        transcription_task=None,
+        transcription_extract_audio=None,
+        transcription_output_dir=None,
+        transcribe_timeout=30,
+        ocr_timeout=30,
+        llm_max_chars=8000,
+        siliconflow_api_key="sk-runtime",
+        dashscope_api_key=None,
+        siliconflow_base_url="https://runtime.example.com/v1/chat/completions",
+        dashscope_base_url="https://example.com/ds",
+        siliconflow_model="runtime-model",
+        dashscope_model="model-b",
+        bili_script=tmp_path / "bili.py",
+        douyin_script=tmp_path / "douyin.js",
+        vision_api_config_id=None,
+        vision_backend="auto",
+        vision_api_base=None,
+        vision_api_path=None,
+        vision_api_key=None,
+        vision_model=None,
+        vision_timeout=None,
+        vision_prompt_id=None,
+        vision_prompt=None,
+        vision_system_prompt=None,
+        vision_sample_ms=900,
+        vision_min_duration_ms=1300,
+        vision_api_configs_path=tmp_path / "api-configs.json",
+        vision_prompts_path=tmp_path / "vision-prompts.json",
+        transcription_presets_path=tmp_path / "presets.json",
+        keep_files=True,
+        summary_providers_path=providers_path,
+        summary_provider_override=True,
+    )
+
+    resolved = build_summary_provider_configs(options)
+
+    assert [item.provider_id for item in resolved] == ["web-summary"]
+    assert resolved[0].base_url == "https://runtime.example.com/v1/chat/completions"
+    assert resolved[0].model == "runtime-model"
+    assert resolved[0].api_key == "sk-runtime"
+
+
+def test_build_summary_provider_configs_web_override_uses_matching_env_key(tmp_path, monkeypatch):
+    providers_path = tmp_path / "summary-providers.json"
+    providers_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "siliconflow",
+                        "name": "SiliconFlow",
+                        "base_url": "https://store.example.com/v1/chat/completions",
+                        "model": "store-model",
+                        "api_key_env": "SILICONFLOW_API_KEY",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "sk-store")
+    options = RuntimeOptions(
+        source="https://example.com/video",
+        project_name="summary",
+        data_dir=tmp_path,
+        output_format="both",
+        whisper_model="base",
+        forced_platform=None,
+        ffmpeg_bin="ffmpeg",
+        whisper_root=None,
+        ears4_api="http://127.0.0.1:7860",
+        eyes_api="http://127.0.0.1:9531",
+        language="zh",
+        transcription_preset_id=None,
+        acquisition_mode="auto",
+        transcription_backend="auto",
+        transcription_device=None,
+        transcription_task=None,
+        transcription_extract_audio=None,
+        transcription_output_dir=None,
+        transcribe_timeout=30,
+        ocr_timeout=30,
+        llm_max_chars=8000,
+        siliconflow_api_key=None,
+        dashscope_api_key=None,
+        siliconflow_base_url="https://store.example.com/v1/chat/completions",
+        dashscope_base_url="https://example.com/ds",
+        siliconflow_model="store-model",
+        dashscope_model="model-b",
+        bili_script=tmp_path / "bili.py",
+        douyin_script=tmp_path / "douyin.js",
+        vision_api_config_id=None,
+        vision_backend="auto",
+        vision_api_base=None,
+        vision_api_path=None,
+        vision_api_key=None,
+        vision_model=None,
+        vision_timeout=None,
+        vision_prompt_id=None,
+        vision_prompt=None,
+        vision_system_prompt=None,
+        vision_sample_ms=900,
+        vision_min_duration_ms=1300,
+        vision_api_configs_path=tmp_path / "api-configs.json",
+        vision_prompts_path=tmp_path / "vision-prompts.json",
+        transcription_presets_path=tmp_path / "presets.json",
+        keep_files=True,
+        summary_providers_path=providers_path,
+        summary_provider_override=True,
+    )
+
+    resolved = build_summary_provider_configs(options)
+
+    assert [item.provider_id for item in resolved] == ["web-summary"]
+    assert resolved[0].api_key == "sk-store"
+
+
+def test_build_summary_provider_configs_preserves_managed_provider_identity(tmp_path):
+    options = RuntimeOptions(
+        source="https://example.com/video",
+        project_name="summary",
+        data_dir=tmp_path,
+        output_format="both",
+        whisper_model="base",
+        forced_platform=None,
+        ffmpeg_bin="ffmpeg",
+        whisper_root=None,
+        ears4_api="http://127.0.0.1:7860",
+        eyes_api="http://127.0.0.1:9531",
+        language="zh",
+        transcription_preset_id=None,
+        acquisition_mode="auto",
+        transcription_backend="auto",
+        transcription_device=None,
+        transcription_task=None,
+        transcription_extract_audio=None,
+        transcription_output_dir=None,
+        transcribe_timeout=30,
+        ocr_timeout=30,
+        llm_max_chars=8000,
+        siliconflow_api_key="sk-openai",
+        dashscope_api_key=None,
+        siliconflow_base_url="https://api.openai.com/v1/chat/completions",
+        dashscope_base_url="https://example.com/ds",
+        siliconflow_model="gpt-demo",
+        dashscope_model="model-b",
+        bili_script=tmp_path / "bili.py",
+        douyin_script=tmp_path / "douyin.js",
+        vision_api_config_id=None,
+        vision_backend="auto",
+        vision_api_base=None,
+        vision_api_path=None,
+        vision_api_key=None,
+        vision_model=None,
+        vision_timeout=None,
+        vision_prompt_id=None,
+        vision_prompt=None,
+        vision_system_prompt=None,
+        vision_sample_ms=900,
+        vision_min_duration_ms=1300,
+        vision_api_configs_path=tmp_path / "api-configs.json",
+        vision_prompts_path=tmp_path / "vision-prompts.json",
+        transcription_presets_path=tmp_path / "presets.json",
+        keep_files=True,
+        summary_provider_override=True,
+        summary_provider_id="openai",
+        summary_provider_name="OpenAI",
+    )
+
+    resolved = build_summary_provider_configs(options)
+
+    assert [item.provider_id for item in resolved] == ["openai"]
+    assert resolved[0].provider_name == "OpenAI"
+    assert resolved[0].base_url == "https://api.openai.com/v1/chat/completions"
+    assert resolved[0].model == "gpt-demo"
+    assert resolved[0].api_key == "sk-openai"

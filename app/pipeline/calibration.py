@@ -38,8 +38,13 @@ def calibrate_transcript(
                 user_prompt_template=cn_prompt.user_prompt_template,
                 transcript=transcript,
             )
-        except Exception:
-            _emit_event(event_callback, "calibration_failed", "校准文本生成失败，跳过校准")
+        except Exception as exc:
+            _emit_event(
+                event_callback,
+                "calibration_failed",
+                "校准文本生成失败，跳过校准",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+            )
             return fallback_calibration(transcript)
         if checkpoint_callback is not None:
             checkpoint_callback({"calibration_cn_text": cn_text})
@@ -53,7 +58,13 @@ def calibrate_transcript(
             user_prompt_template=en_prompt.user_prompt_template,
             transcript=transcript,
         )
-    except Exception:
+    except Exception as exc:
+        _emit_event(
+            event_callback,
+            "calibration_failed",
+            "英文校准生成失败，已保留中文校准",
+            {"error_type": type(exc).__name__, "error": str(exc), "language": "en"},
+        )
         en_text = ""
 
     _emit_event(event_callback, "calibration_en_completed", "英文校准完成")

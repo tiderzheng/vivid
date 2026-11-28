@@ -9,6 +9,15 @@ $requirementsPath = Join-Path $RepoRoot "requirements.txt"
 $torchMode = if ($env:VIVID_TORCH_MODE) { $env:VIVID_TORCH_MODE.Trim().ToLowerInvariant() } else { "" }
 
 if (Test-Path $venvPython) {
+    & $venvPython -c "from importlib.metadata import version; from websockets.sync.client import connect; assert tuple(map(int, version('yt-dlp').split('.'))) >= (2026, 8, 19)" *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Updating Douyin download runtime..." -ForegroundColor Yellow
+        & $venvPython -m pip install "yt-dlp>=2026.8.19" "websockets>=15,<16"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to update the Douyin download runtime."
+            exit 1
+        }
+    }
     return $venvPython
 }
 

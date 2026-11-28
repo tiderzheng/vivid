@@ -326,7 +326,21 @@ class C:
         _activate_buvid(self.s,values)
     def r(self,m,u,**kw):
         h={'User-Agent':UA,'Referer':RF}; h.update(kw.pop('headers',{}) or {})
-        x=self.s.request(m,u,headers=h,timeout=20,**kw); x.raise_for_status(); return x
+        x=self.s.request(m,u,headers=h,timeout=20,**kw)
+        if x.status_code==412 and self.s.trust_env:
+            # A system HTTP(S)/ALL_PROXY can have an exit IP rejected by Bilibili
+            # even when the same request succeeds directly. Retry once without
+            # environment proxies and keep the working route for CDN requests.
+            self.s.trust_env=False
+            try:
+                direct=self.s.request(m,u,headers=h,timeout=20,**kw)
+            except requests.RequestException:
+                self.s.trust_env=True
+            else:
+                if direct.status_code!=412:
+                    direct.raise_for_status(); return direct
+                self.s.trust_env=True
+        x.raise_for_status(); return x
     def j(self,u,p=None,h=None,sig=False,path=None):
         p=dict(p or {})
         request_params=self.sign(p) if sig else p
@@ -447,15 +461,21 @@ def audios(dash):
 def dl(c:C,ul:list[str],out:Path,ref:str,label:str):
     out.parent.mkdir(parents=True,exist_ok=True)
     last=None
-    candidates=_ordered_candidate_urls(c,ul,ref)
+    candidates=list(dict.fromkeys(ul))
+    part=out.with_name(f'{out.name}.part')
     for i,u in enumerate(candidates,1):
         try:
             with c.r('GET',u,headers={'Referer':ref},stream=True) as r:
-                with out.open('wb') as f:
+                ct=str(r.headers.get('Content-Type') or r.headers.get('content-type') or '').lower()
+                if 'text' in ct or 'json' in ct: raise E(f'invalid CDN content type: {ct}')
+                with part.open('wb') as f:
                     for b in r.iter_content(1024*128):
                         if b:f.write(b)
+            if not part.exists() or part.stat().st_size==0: raise E('empty CDN response')
+            part.replace(out)
             print(f"[ok] {label}: {out}"); return
         except Exception as ex:
+            part.unlink(missing_ok=True)
             last=ex; print(f"[warn] {label} mirror#{i} failed")
     raise E(f"all mirrors failed for {label}: {last}")
 

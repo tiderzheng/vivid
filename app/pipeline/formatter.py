@@ -4,6 +4,7 @@ from ..models.calibration import CalibrationResult
 from ..models.source import SourceInfo
 from ..models.summary import SummaryResult
 from ..models.transcript import TranscriptResult
+from ..utils.article_formatting import format_calibrated_article
 
 
 def render_quickread(source: SourceInfo, transcript: TranscriptResult, summary: SummaryResult, output_format: str, calibration: CalibrationResult | None = None) -> str:
@@ -54,7 +55,7 @@ def render_quickread(source: SourceInfo, transcript: TranscriptResult, summary: 
                 "",
                 "---------- 📝 AI 校准文本（中文） ----------",
                 "",
-                calibration.cn_text or "[空]",
+                format_calibrated_article(calibration.cn_text, language="zh") or "[空]",
                 "",
             ]
         )
@@ -63,7 +64,7 @@ def render_quickread(source: SourceInfo, transcript: TranscriptResult, summary: 
                 [
                     "---------- 📝 Calibrated Text (English) ----------",
                     "",
-                    calibration.en_text or "[空]",
+                    format_calibrated_article(calibration.en_text, language="en") or "[空]",
                     "",
                 ]
             )
