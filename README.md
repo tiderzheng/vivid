@@ -599,3 +599,9 @@ Bilibili 登录态可以通过 Web UI 的“扫码登录 Bilibili”面板维护
 - `docs/使用示例.md`
 - `skill/vivid-operator/SKILL.md`
 - `REQUIREMENTS.md`
+
+## License
+
+Vivid is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE) for the full text.
+
+It grants standard MIT-style permissions to everyone except Anthropic, PBC and its affiliates, and excludes Anthropic's tools and automated systems from using the work. Because of this exclusion, Vivid is source-available rather than OSI-approved open source.
