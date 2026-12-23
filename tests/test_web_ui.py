@@ -2505,6 +2505,24 @@ def test_web_worker_input_does_not_persist_credentials(tmp_path, monkeypatch):
     assert env["VIVID_WORKER_SESSDATA"] == "sess-secret"
 
 
+def test_web_worker_env_uses_project_temp_without_changing_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import web
+
+    settings = _build_settings(tmp_path)
+    settings.data_dir = tmp_path / "custom-output"
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(name, "unwritable-user-temp")
+
+    env = web._build_worker_env(settings, {})
+
+    expected = settings.repo_root / "data" / ".vivid" / "tmp"
+    assert expected.is_dir()
+    assert all(env[name] == str(expected) for name in ("TEMP", "TMP", "TMPDIR"))
+    assert all(web.os.environ[name] == "unwritable-user-temp" for name in ("TEMP", "TMP", "TMPDIR"))
+
+
 def test_web_worker_env_does_not_reuse_settings_summary_key_for_override(tmp_path):
     settings = _build_settings(tmp_path)
     settings.siliconflow_api_key = "settings-summary"

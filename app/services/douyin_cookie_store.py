@@ -12,6 +12,7 @@ from typing import Any
 
 from ..exceptions import VividError
 from .douyin_browser import find_browser_executable
+from .runtime_temp import configure_project_temp
 
 _COOKIE_FILE = Path("configs") / "secrets" / "douyin_cookie.json"
 _REQUIRED_COOKIE_KEYS = {"ttwid", "odin_tt", "passport_csrf_token"}
@@ -122,7 +123,9 @@ def _create_anonymous_session_with_edge_cdp(source: str) -> DouyinBrowserSession
         raise VividError("the bundled HTTP/WebSocket runtime is unavailable") from exc
 
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    temp_root = configure_project_temp()
     with tempfile.TemporaryDirectory(
+        dir=temp_root,
         prefix="vivid-douyin-edge-",
         ignore_cleanup_errors=True,
     ) as profile_dir:
@@ -235,6 +238,7 @@ def _create_anonymous_session_with_playwright(source: str) -> DouyinBrowserSessi
         ) from exc
 
     try:
+        configure_project_temp()
         with sync_playwright() as playwright:
             launch_options: dict[str, Any] = {"headless": True}
             browser_binary = find_browser_executable()
@@ -302,6 +306,7 @@ async def capture_douyin_cookies() -> Path:
             "then run `python -m playwright install chromium`."
         ) from exc
 
+    configure_project_temp()
     async with async_playwright() as playwright:
         launch_options: dict[str, Any] = {"headless": False}
         browser_binary = find_browser_executable()

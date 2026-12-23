@@ -493,6 +493,8 @@ OCR 默认也由 **瞬知** 自己配置。
 
 抖音视频页现在不再内置 SSR 视频信息，所以下载走「真实浏览器会话」：Playwright 用独立临时配置启动本机 Chrome/Edge，页面自己过完签名校验后，Vivid 在页面内调用 `aweme/v1/web/aweme/detail/` 拿到标题和 `play_addr`，再直连 CDN 下载无水印 MP4。这个过程不会读取或覆盖用户自己的浏览器配置，也不需要登录。helper 与 yt-dlp 只在浏览器路径不可用时才尝试：先使用已保存的登录 Cookie，没有登录 Cookie 时用临时匿名会话。只有受登录态限制的视频才需要执行一次 `python -m app.control_cli douyin-auth`：程序会打开独立浏览器窗口，登录成功后回到终端按回车保存 Cookie。
 
+浏览器临时文件、独立配置和 Edge 备用会话统一创建在项目目录的 `data/.vivid/tmp/` 下，运行时自动创建。Web 任务进程会继承该目录；直接调用抖音下载或登录时，也会在 Playwright 驱动启动前设置临时路径。正常关闭会话后会清理对应的临时子目录，`data/.vivid/tmp/` 本身保留，并已由 `.gitignore` 忽略。该路径固定在项目下，与 `VIVID_DATA_DIR` 指定的产物目录分开。
+
 Bilibili 登录态可以通过 Web UI 的“扫码登录 Bilibili”面板维护，也可以走控制命令：
 
 ```powershell

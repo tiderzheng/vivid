@@ -11,6 +11,7 @@ import requests
 
 from ..exceptions import VividError
 from ..utils.logging_utils import log_event
+from .runtime_temp import configure_project_temp
 
 DETAIL_API_PATH = "/aweme/v1/web/aweme/detail/"
 
@@ -321,6 +322,7 @@ def _fetch_detail_payload(
             "is installed)."
         ) from exc
 
+    configure_project_temp()
     deadline = time.monotonic() + timeout
     last_error = "no detail payload"
     page_url = f"https://www.douyin.com/video/{aweme_id}"

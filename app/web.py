@@ -39,6 +39,7 @@ from .services.bili_auth import (
 from .services.bili_cookie_store import save_bili_cookie
 from .services.dependency_bootstrap import ensure_opencv_dependency
 from .services.diagnostics import build_error_summary, extract_failure_chain
+from .services.runtime_temp import project_temp_env
 from .services.run_state import (
     available_resume_stages as checkpoint_available_resume_stages,
     load_run_state,
@@ -3761,6 +3762,7 @@ def _worker_values_payload(values: dict[str, Any]) -> dict[str, Any]:
 
 def _build_worker_env(settings: Settings, values: dict[str, Any]) -> dict[str, str]:
     env = dict(os.environ)
+    env.update(project_temp_env(repo_root=settings.repo_root))
     for name, value in {
         "VIVID_WORKER_BILI_COOKIE": _text_or_none(values.get("bili_cookie")) or settings.bili_cookie,
         "VIVID_WORKER_SESSDATA": _text_or_none(values.get("sessdata")) or settings.sessdata,
