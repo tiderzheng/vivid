@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ...adapters.anthropic import try_normalize_protocol
 from .models import VisionApiConfig, VisionPromptItem
 
 
@@ -68,6 +69,8 @@ class VisionConfigStore:
                     "prompt": item.prompt,
                     "system_prompt": item.system_prompt,
                     "api_key_env": item.api_key_env,
+                    "protocol": item.protocol,
+                    "reasoning": item.reasoning,
                 }
                 for item in self.api_configs
             ],
@@ -97,6 +100,14 @@ def load_vision_store(api_configs_path: Path, prompts_path: Path) -> VisionConfi
     if isinstance(api_payload, dict):
         store.selected_api_config_id = api_payload.get("selected_id")
         for item in api_payload.get("items", []):
+            raw_protocol = item.get("protocol")
+            if raw_protocol is None:
+                raw_protocol = item.get("api")
+            protocol = try_normalize_protocol(raw_protocol if isinstance(raw_protocol, str) else None)
+            raw_reasoning = item.get("reasoning")
+            if raw_reasoning is None:
+                raw_reasoning = item.get("reasoning_effort")
+            reasoning = str(raw_reasoning).strip() if isinstance(raw_reasoning, str) and raw_reasoning.strip() else None
             store.api_configs.append(
                 VisionApiConfig(
                     id=str(item.get("id", "")).strip(),
@@ -110,6 +121,8 @@ def load_vision_store(api_configs_path: Path, prompts_path: Path) -> VisionConfi
                     prompt=str(item.get("prompt", "")).strip(),
                     system_prompt=str(item.get("system_prompt", "")).strip(),
                     api_key_env=str(item.get("api_key_env", "")).strip() or None,
+                    protocol=protocol,
+                    reasoning=reasoning,
                 )
             )
     prompt_payload = _load_json(prompts_path)

@@ -96,14 +96,16 @@ def _normalize_result(result: Any) -> dict[str, Any]:
         if isinstance(item, dict):
             text = str(item.get("text") or "").strip()
             texts.append(text)
-            segments.append(
-                {
-                    "id": item.get("key", index),
-                    "start": None,
-                    "end": None,
-                    "text": text,
-                }
-            )
+            start_ms, end_ms = _timestamp_bounds_ms(item.get("timestamp"))
+            payload: dict[str, Any] = {
+                "id": item.get("key", index),
+                "start": start_ms,
+                "end": end_ms,
+                "text": text,
+            }
+            if start_ms is not None and end_ms is not None:
+                payload["time_unit"] = "milliseconds"
+            segments.append(payload)
             continue
         text = str(item).strip()
         texts.append(text)
@@ -113,6 +115,37 @@ def _normalize_result(result: Any) -> dict[str, Any]:
         "segments": segments,
         "language": "zh",
     }
+
+
+def _timestamp_bounds_ms(value: Any) -> tuple[int | None, int | None]:
+    """Return token-level FunASR timestamp bounds (milliseconds) when present.
+
+    FunASR reports ``timestamp`` as ``[[start_ms, end_ms], ...]`` per token.
+    Only well-formed numeric pairs are accepted; anything else yields
+    ``(None, None)`` so the caller can fall back to chunk-level timing
+    instead of guessing values.
+    """
+
+    if not isinstance(value, (list, tuple)) or not value:
+        return None, None
+    bounds: list[tuple[int, int]] = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None, None
+        start, end = item
+        if isinstance(start, bool) or isinstance(end, bool):
+            return None, None
+        try:
+            start_ms = int(round(float(start)))
+            end_ms = int(round(float(end)))
+        except (TypeError, ValueError):
+            return None, None
+        if start_ms < 0 or end_ms < start_ms:
+            return None, None
+        bounds.append((start_ms, end_ms))
+    if not bounds:
+        return None, None
+    return bounds[0][0], max(end for _, end in bounds)
 
 
 def _funasr_device(device: str) -> str:

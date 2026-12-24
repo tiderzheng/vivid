@@ -4,7 +4,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .config import Settings
-from .models.runtime import RuntimeOptions
+from .models.runtime import (
+    RuntimeOptions,
+    normalize_model_ref,
+    normalize_optional_path,
+    normalize_reasoning_override,
+    validate_llm_max_chars,
+)
 from .services.ffmpeg_locator import resolve_ffmpeg_bin
 
 
@@ -35,6 +41,47 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
 
     data_dir = _coerce_path(values.get("data_dir")) or settings.data_dir
     whisper_root = _coerce_path(values.get("whisper_root")) or settings.whisper_root or data_dir / "models"
+    models_config_path = (
+        _coerce_path(values.get("models_config_path"))
+        or _coerce_path(values.get("models_file"))
+        or normalize_optional_path(getattr(settings, "models_config_path", None))
+    )
+    summary_model_ref = normalize_model_ref(
+        _text_or_none(values.get("summary_model_ref"))
+        or getattr(settings, "summary_model_ref", None),
+        field_name="summary_model_ref",
+    )
+    calibration_model_ref = normalize_model_ref(
+        _text_or_none(values.get("calibration_model_ref"))
+        or getattr(settings, "calibration_model_ref", None),
+        field_name="calibration_model_ref",
+    )
+    vision_model_ref = normalize_model_ref(
+        _text_or_none(values.get("vision_model_ref"))
+        or getattr(settings, "vision_model_ref", None),
+        field_name="vision_model_ref",
+    )
+    summary_reasoning = normalize_reasoning_override(
+        _text_or_none(values.get("summary_reasoning"))
+        or getattr(settings, "summary_reasoning", None),
+        field_name="summary_reasoning",
+    )
+    calibration_reasoning = normalize_reasoning_override(
+        _text_or_none(values.get("calibration_reasoning"))
+        or getattr(settings, "calibration_reasoning", None),
+        field_name="calibration_reasoning",
+    )
+    vision_reasoning = normalize_reasoning_override(
+        _text_or_none(values.get("vision_reasoning"))
+        or getattr(settings, "vision_reasoning", None),
+        field_name="vision_reasoning",
+    )
+    raw_llm_max_chars = values.get("llm_max_chars")
+    if raw_llm_max_chars is None or (
+        isinstance(raw_llm_max_chars, str) and not raw_llm_max_chars.strip()
+    ):
+        raw_llm_max_chars = settings.llm_max_chars
+    llm_max_chars = validate_llm_max_chars(raw_llm_max_chars, field_name="llm_max_chars")
 
     return RuntimeOptions(
         source=_require_text(values, "source"),
@@ -71,7 +118,7 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
         ),
         transcribe_timeout=_int_or_default(values.get("transcribe_timeout"), settings.transcribe_timeout),
         ocr_timeout=_int_or_default(values.get("ocr_timeout"), settings.ocr_timeout),
-        llm_max_chars=_int_or_default(values.get("llm_max_chars"), settings.llm_max_chars),
+        llm_max_chars=llm_max_chars,
         siliconflow_api_key=(
             summary_api_key
             or (None if summary_provider_override else settings.siliconflow_api_key)
@@ -95,6 +142,8 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
         vision_api_path=_text_or_none(values.get("vision_api_path")) or settings.vision_api_path,
         vision_api_key=_text_or_none(values.get("vision_api_key")) or settings.vision_api_key,
         vision_model=_text_or_none(values.get("vision_model")) or settings.vision_model,
+        vision_protocol=_text_or_none(values.get("vision_protocol")) or settings.vision_protocol,
+        vision_reasoning=vision_reasoning,
         vision_timeout=_int_or_optional(values.get("vision_timeout"), settings.vision_timeout),
         vision_prompt_id=_text_or_none(values.get("vision_prompt_id")) or settings.vision_prompt_id,
         vision_prompt=_text_or_none(values.get("vision_prompt")) or settings.vision_prompt,
@@ -146,6 +195,12 @@ def build_runtime_options(settings: Settings, values: Mapping[str, Any]) -> Runt
         calibration_prompts_path=(
             _coerce_path(values.get("calibration_prompts_path")) or settings.calibration_prompts_path
         ),
+        models_config_path=models_config_path,
+        summary_model_ref=summary_model_ref,
+        calibration_model_ref=calibration_model_ref,
+        vision_model_ref=vision_model_ref,
+        summary_reasoning=summary_reasoning,
+        calibration_reasoning=calibration_reasoning,
     )
 
 

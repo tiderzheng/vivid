@@ -94,6 +94,65 @@ def test_paraformer_service_prefers_cached_model_paths(tmp_path, monkeypatch):
     assert result["text"] == "缓存路径"
 
 
+def test_paraformer_service_maps_funasr_token_timestamps_to_milliseconds(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty-modelscope-cache"))
+
+    class FakeAutoModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def generate(self, **kwargs):
+            return [
+                {
+                    "key": "audio",
+                    "text": "你好",
+                    "timestamp": [[0, 300], [300, 650]],
+                }
+            ]
+
+    fake_module = types.ModuleType("funasr")
+    fake_module.AutoModel = FakeAutoModel
+    monkeypatch.setitem(sys.modules, "funasr", fake_module)
+
+    service = ParaformerService(model_root=tmp_path / "models")
+    result = service.transcribe(audio_path, device="cpu", language="zh", task="transcribe")
+
+    assert result["segments"][0]["start"] == 0
+    assert result["segments"][0]["end"] == 650
+    assert result["segments"][0]["time_unit"] == "milliseconds"
+    assert result["segments"][0]["text"] == "你好"
+
+
+def test_paraformer_service_leaves_missing_or_invalid_timestamps_unset(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty-modelscope-cache"))
+
+    class FakeAutoModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def generate(self, **kwargs):
+            return [
+                {"key": "audio", "text": "无时间"},
+                {"key": "audio2", "text": "坏时间", "timestamp": [[500, 100]]},
+            ]
+
+    fake_module = types.ModuleType("funasr")
+    fake_module.AutoModel = FakeAutoModel
+    monkeypatch.setitem(sys.modules, "funasr", fake_module)
+
+    service = ParaformerService(model_root=tmp_path / "models")
+    result = service.transcribe(audio_path, device="cpu", language="zh", task="transcribe")
+
+    for segment in result["segments"]:
+        assert segment["start"] is None
+        assert segment["end"] is None
+        assert "time_unit" not in segment
+
+
 def test_paraformer_service_rejects_translate_task(tmp_path, monkeypatch):
     audio_path = tmp_path / "audio.wav"
     audio_path.write_bytes(b"wav")

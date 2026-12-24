@@ -16,15 +16,18 @@ from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import requests
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from fastapi.staticfiles import StaticFiles
 
 from .config import Settings, load_settings
-from .constants import DEFAULT_SILICONFLOW_BASE
+from .constants import DEFAULT_SILICONFLOW_BASE, MEDIA_EXTS
 from .pipeline.orchestrator import OrchestratorResult, run_quickread
 from .runtime_factory import build_runtime_options
 from .services.bili_auth import (
@@ -52,6 +55,10 @@ from .subsystems.transcription.store import load_transcription_store
 from .subsystems.vision.resolver import build_vision_request_config
 from .subsystems.vision.store import load_vision_store
 from .utils.openai_compat import chat_completions_url, chat_response_content
+from .web_models import models_summary_for_bootstrap
+from .web_models import router as models_router
+from .web_ui import router as ui_router
+from .web_ui_static import assets_dir as ui_assets_dir, has_built_ui, index_path as ui_index_path, spa_index_response
 
 TERMINAL_JOB_STATUSES = {"completed", "failed", "cancelled"}
 SENSITIVE_JOB_KEYS = {
@@ -68,7 +75,311 @@ SENSITIVE_SETTINGS_KEYS = {
     "vision_api_key",
 }
 
+# ---------------------------------------------------------------------------
+# Same-origin write guard (CSRF, SEC-01) + Host allowlist (DNS rebinding,
+# SEC-R2-01).
+#
+# Host check (every HTTP request, reads included): the ``Host`` header hostname
+# must be a loopback name (``127.0.0.1`` / ``localhost`` / ``::1``) or a
+# hostname the operator configured through ``VIVID_WEB_ALLOWED_HOSTS`` (comma
+# separated; ``*.suffix`` wildcards and ``host:port`` entries are accepted;
+# ``VIVID_WEB_HOST`` / ``VIVID_WEB_UI_HOST`` are honoured as listen-host
+# aliases).  Without this a DNS-rebinding page could make its own domain
+# resolve to 127.0.0.1 and then present ``Host`` + ``Origin`` of that domain,
+# which the origin-only comparison below would accept as "same origin".
+# Missing, duplicated or malformed Host headers are refused with 400.
+#
+# Write guard: every state-changing request (anything except GET/HEAD/OPTIONS)
+# must either come from this very origin (browser ``Origin``/``Referer``
+# matches the request ``Host``), or carry no browser provenance header at all
+# (curl, TestClient, CLI, MCP).  Cross-origin browser requests are rejected,
+# and so are "simple" CORS requests whose body is ``text/plain`` (a browser
+# can send those cross-site without a preflight; JSON APIs must use
+# ``application/json``).  The Vite dev server (loopback:5173) is accepted as a
+# same-machine development origin, nothing else is.
+# ---------------------------------------------------------------------------
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEV_UI_ORIGINS = frozenset({"http://127.0.0.1:5173", "http://localhost:5173"})
+_CSRF_ERROR_CODE = "cross_origin_write_forbidden"
+_TEXT_PLAIN_ERROR_CODE = "text_plain_write_forbidden"
+_HOST_NOT_ALLOWED_CODE = "host_not_allowed"
+_HOST_HEADER_INVALID_CODE = "host_header_invalid"
+_ALLOWED_HOSTS_ENV = "VIVID_WEB_ALLOWED_HOSTS"
+_LISTEN_HOST_ENVS = ("VIVID_WEB_HOST", "VIVID_WEB_UI_HOST")
+# A refused request never reaches a route handler, but its body may already be in
+# flight.  Answering and closing the socket with unread request data makes Windows
+# send a TCP RST that races the 403/400 response (clients see ConnectionResetError;
+# t57 F-CROSS-02 measured ~10% flaky on the real-host regression).  The rejection
+# path therefore drains the request body (bounded in bytes, chunks and time) before
+# replying and marks the reply ``Connection: close`` so the socket closes gracefully.
+_REFUSED_BODY_DRAIN_MAX_BYTES = 1024 * 1024
+_REFUSED_BODY_DRAIN_MAX_CHUNKS = 256
+_REFUSED_BODY_DRAIN_MAX_SECONDS = 3.0
+
+
+def _origin_parts(value: str) -> tuple[str, str, int] | None:
+    """Return ``(scheme, hostname, port)`` for an Origin/Referer/URL value."""
+    text = str(value or "").strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parts = urlsplit(text)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, int(port)
+
+
+def _request_origin_parts(request: Request) -> tuple[str, str, int] | None:
+    host_header = str(request.headers.get("host") or "").strip()
+    if not host_header:
+        return None
+    scheme = str(getattr(request.url, "scheme", "") or "http").lower()
+    return _origin_parts(f"{scheme}://{host_header}")
+
+
+def _origin_matches_request(candidate: tuple[str, str, int] | None, own: tuple[str, str, int] | None) -> bool:
+    if candidate is None or own is None:
+        return False
+    if candidate == own:
+        return True
+    # Local development: the Vite dev server proxies /api to this loopback
+    # server; the browser's Origin is the dev server, the Host is loopback.
+    if own[1] in _LOOPBACK_HOSTNAMES:
+        return f"{candidate[0]}://{candidate[1]}:{candidate[2]}" in _DEV_UI_ORIGINS
+    return False
+
+
+def _parse_host_header_hostname(value: str) -> str | None:
+    """Return the lowercase hostname carried by a ``Host`` header value, or ``None`` if malformed."""
+    text = str(value or "").strip().lower()
+    if not text or len(text) > 255:
+        return None
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in text):
+        return None
+    if any(ch in "/\\@?#%,; " for ch in text):
+        return None
+    if text.startswith("["):
+        # Bracketed IPv6 literal, optionally followed by :port.
+        end = text.find("]")
+        if end < 0:
+            return None
+        rest = text[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return None
+        hostname = text[1:end]
+        if not hostname or any(ch not in "0123456789abcdef:." for ch in hostname):
+            return None
+        return hostname
+    try:
+        parts = urlsplit("http://" + text)
+        hostname = parts.hostname
+        _ = parts.port  # raises ValueError for a non-numeric / out-of-range port
+    except ValueError:
+        return None
+    if not hostname or parts.username is not None or parts.password is not None:
+        return None
+    if parts.path or parts.query or parts.fragment:
+        return None
+    hostname = hostname.rstrip(".").lower()
+    if not hostname or len(hostname) > 253:
+        return None
+    if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789.-_:" for ch in hostname):
+        return None
+    return hostname
+
+
+def _add_allowed_host(entry: str, exact: set[str], wildcards: list[str]) -> None:
+    text = str(entry or "").strip().lower()
+    if not text:
+        return
+    if text.startswith("*."):
+        suffix = _parse_host_header_hostname(text[2:])
+        if suffix and ":" not in suffix and not suffix.startswith("."):
+            wildcards.append(suffix)
+        return
+    if "://" in text:
+        parsed = _origin_parts(text)
+        if parsed is not None:
+            exact.add(parsed[1])
+        return
+    hostname = _parse_host_header_hostname(text)
+    if hostname:
+        exact.add(hostname)
+
+
+def _allowed_hostnames() -> tuple[frozenset[str], tuple[str, ...]]:
+    """Hostnames accepted in the ``Host`` header: loopback names + configured operators' hosts."""
+    exact: set[str] = set(_LOOPBACK_HOSTNAMES)
+    wildcards: list[str] = []
+    for item in re.split(r"[,;\s]+", os.environ.get(_ALLOWED_HOSTS_ENV, "")):
+        _add_allowed_host(item, exact, wildcards)
+    for env_name in _LISTEN_HOST_ENVS:
+        _add_allowed_host(os.environ.get(env_name, ""), exact, wildcards)
+    return frozenset(exact), tuple(sorted(set(wildcards)))
+
+
+def _hostname_is_allowed(hostname: str, exact: frozenset[str], wildcards: tuple[str, ...]) -> bool:
+    if hostname in exact:
+        return True
+    return any(hostname.endswith("." + suffix) for suffix in wildcards)
+
+
+def _host_header_values(scope: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    for raw_name, raw_value in scope.get("headers") or []:
+        name = raw_name.decode("latin-1").lower() if isinstance(raw_name, (bytes, bytearray)) else str(raw_name).lower()
+        if name != "host":
+            continue
+        if isinstance(raw_value, (bytes, bytearray)):
+            values.append(raw_value.decode("latin-1", "replace"))
+        else:
+            values.append(str(raw_value))
+    return values
+
+
+def _host_request_rejection(scope: dict[str, Any]) -> tuple[int, str, str] | None:
+    """DNS-rebinding guard: ``(status, code, message)`` when the request Host is not acceptable."""
+    values = _host_header_values(scope)
+    if len(values) != 1:
+        return (400, _HOST_HEADER_INVALID_CODE, "exactly one Host header is required")
+    hostname = _parse_host_header_hostname(values[0])
+    if hostname is None:
+        return (400, _HOST_HEADER_INVALID_CODE, "the Host header is malformed")
+    exact, wildcards = _allowed_hostnames()
+    if not _hostname_is_allowed(hostname, exact, wildcards):
+        return (
+            403,
+            _HOST_NOT_ALLOWED_CODE,
+            "the Host header is not allowed: this server only accepts loopback hostnames "
+            "(127.0.0.1, localhost, ::1) or hostnames configured via VIVID_WEB_ALLOWED_HOSTS",
+        )
+    return None
+
+
+def _write_request_rejection(request: Request) -> tuple[str, str] | None:
+    """Return ``(code, message)`` when an unsafe request must be refused."""
+    method = str(getattr(request, "method", "GET") or "GET").upper()
+    if method in _SAFE_HTTP_METHODS:
+        return None
+    headers = request.headers
+    content_type = str(headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type == "text/plain":
+        return (
+            _TEXT_PLAIN_ERROR_CODE,
+            "text/plain is not accepted for state-changing requests; use application/json or multipart/form-data",
+        )
+    sec_fetch_site = str(headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return (_CSRF_ERROR_CODE, "cross-site state-changing requests are not allowed")
+    own = _request_origin_parts(request)
+    origin_header = str(headers.get("origin") or "").strip()
+    if origin_header:
+        if not _origin_matches_request(_origin_parts(origin_header), own):
+            return (_CSRF_ERROR_CODE, "request Origin is not allowed to change state on this server")
+        return None
+    referer_header = str(headers.get("referer") or "").strip()
+    if referer_header:
+        # A browser that sends Referer but no Origin is still held to same-origin.
+        referer_origin = _origin_parts(referer_header)
+        if referer_origin is None or not _origin_matches_request(referer_origin, own):
+            return (_CSRF_ERROR_CODE, "request Referer is not allowed to change state on this server")
+        return None
+    # No browser provenance headers: non-browser local clients (tests, curl,
+    # CLI, MCP) are allowed; the text/plain rejection above already ran.
+    return None
+
+
+async def _drain_refused_request_body(receive: Any) -> bool:
+    """Read and discard the body of an already-refused HTTP request (bounded).
+
+    Returns True when the whole body was consumed (``more_body`` false), False when
+    the byte / chunk / time bound was reached, the client went away, or an unexpected
+    ASGI message arrived.  The caller sends the normal 403/400 JSON response with
+    ``Connection: close`` either way; draining first guarantees that a client which
+    is still writing its (small) body receives the refusal instead of a TCP reset.
+    """
+    deadline = time.monotonic() + _REFUSED_BODY_DRAIN_MAX_SECONDS
+    total = 0
+    chunks = 0
+    while chunks < _REFUSED_BODY_DRAIN_MAX_CHUNKS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            message = await asyncio.wait_for(receive(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return False
+        except Exception:  # noqa: BLE001 - client disconnect / transport error: refuse anyway
+            return False
+        if not isinstance(message, dict) or message.get("type") != "http.request":
+            # ``http.disconnect`` (client gone) or an unexpected message: nothing more to drain.
+            return False
+        body = message.get("body") or b""
+        if not isinstance(body, (bytes, bytearray, memoryview)):
+            return False
+        total += len(body)
+        chunks += 1
+        if not message.get("more_body", False):
+            return True
+        if total >= _REFUSED_BODY_DRAIN_MAX_BYTES:
+            return False
+    return False
+
+
+def _refusal_response(status_code: int, code: str, message: str) -> JSONResponse:
+    """The structured 4xx refusal used by the guard middleware (always closes the connection)."""
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "detail": message, "error": {"code": code, "message": message}},
+        headers={"Connection": "close"},
+    )
+
+
+class WriteOriginGuardMiddleware:
+    """ASGI middleware enforcing the Host allowlist (all requests) and the same-origin write policy."""
+
+    def __init__(self, inner_app: Any) -> None:
+        self.app = inner_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type == "websocket":
+            host_rejection = _host_request_rejection(scope)
+            if host_rejection is not None:
+                _status_code, code, _message = host_rejection
+                await send({"type": "websocket.close", "code": 1008, "reason": code})
+                return
+        if scope_type == "http":
+            host_rejection = _host_request_rejection(scope)
+            if host_rejection is not None:
+                status_code, code, message = host_rejection
+                # Drain first (bounded) so the client's in-flight body does not turn the
+                # refusal into a TCP reset, then answer and close gracefully (F-CROSS-02).
+                await _drain_refused_request_body(receive)
+                await _refusal_response(status_code, code, message)(scope, receive, send)
+                return
+            request = Request(scope)
+            rejection = _write_request_rejection(request)
+            if rejection is not None:
+                code, message = rejection
+                await _drain_refused_request_body(receive)
+                await _refusal_response(403, code, message)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="Vivid Web UI")
+app.include_router(models_router)
+app.include_router(ui_router)
+app.add_middleware(WriteOriginGuardMiddleware)
 _ORIGINAL_RUN_QUICKREAD = run_quickread
 
 
@@ -183,6 +494,8 @@ class WebJobManager:
         page: int = 1,
         page_size: int = 10,
         query: str | None = None,
+        status_filter: str | None = None,
+        sort: str = "created",
     ) -> dict[str, Any]:
         page = max(1, int(page or 1))
         page_size = min(100, max(1, int(page_size or 10)))
@@ -199,6 +512,14 @@ class WebJobManager:
                     for record in ordered_records
                     if _job_matches_query(record, keyword)
                 ]
+            if status_filter and status_filter != "all":
+                ordered_records = [
+                    record
+                    for record in ordered_records
+                    if _record_matches_ui_filter(record, status_filter)
+                ]
+            if sort == "updated":
+                ordered_records.sort(key=lambda record: record.updated_at or "", reverse=True)
             total = len(ordered_records)
             total_pages = max(1, (total + page_size - 1) // page_size)
             page = min(page, total_pages)
@@ -414,6 +735,11 @@ class WebJobManager:
             self._save_locked()
         if delete_files:
             _delete_job_files(settings, record)
+        # Internal temporary copies are never user output.  The worker scratch
+        # directory and the uploaded-input copy are removed on *every* delete
+        # (F-RS-01 / OBS-RS-1); ``delete_files=false`` keeps only the final
+        # output workdir / artifacts.
+        _delete_job_internal_copies(settings, record)
         return record.to_dict()
 
     def _run_job(
@@ -594,7 +920,7 @@ class WebJobManager:
                     title=_text_or_none(source.get("title")),
                     project_name=_text_or_none(source.get("title")) or _text_or_none(values.get("project_name")),
                     workdir=_text_or_none(files.get("workdir")),
-                    data_paths=_job_data_paths_from_result_payload(result_payload, values),
+                    data_paths=_job_data_paths_from_result_payload(result_payload, values, worker_dir=worker_dir),
                     result=result_payload,
                     error=None,
                     worker_pid=None,
@@ -846,9 +1172,11 @@ def get_job_manager(settings: Settings) -> WebJobManager:
         return manager
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return _render_index()
+@app.get("/")
+async def index() -> Any:
+    if has_built_ui():
+        return spa_index_response()
+    return HTMLResponse(_render_index())
 
 
 @app.get("/api/health")
@@ -879,9 +1207,73 @@ async def bootstrap() -> dict[str, Any]:
         ),
         "options": _options_payload(settings),
         "dependencies": {"opencv": dependency_status},
+        "models_summary": models_summary_for_bootstrap(settings),
         "stats": manager.stats(),
         **manager.query_jobs(page=1, page_size=10),
     }
+
+
+@app.get("/api/ui/bootstrap")
+async def ui_bootstrap() -> dict[str, Any]:
+    """Secret-free bootstrap payload for the new SPA.
+
+    Reuses the legacy defaults/options but removes every AI key value; the new
+    UI reads secrets only through write-only endpoints and never renders them.
+    """
+    settings = load_settings()
+    manager = get_job_manager(settings)
+    preferred_output_dir = load_preferred_output_dir(settings)
+    preferred_vision_openai = load_preferred_vision_openai(settings)
+    preferred_summary_openai = load_preferred_summary_openai(settings)
+    defaults = _settings_defaults(
+        settings,
+        preferred_output_dir,
+        preferred_vision_openai,
+        preferred_summary_openai,
+    )
+    for secret_key in ("summary_api_key", "vision_api_key", "bili_cookie", "sessdata", "siliconflow_api_key", "dashscope_api_key"):
+        defaults.pop(secret_key, None)
+    defaults["llm_max_chars"] = int(getattr(settings, "llm_max_chars", 8000) or 0)
+    defaults["keep_files"] = True
+    return {
+        "ok": True,
+        "defaults": defaults,
+        "options": _options_payload(settings),
+        "stats": manager.stats(),
+        "models_summary": models_summary_for_bootstrap(settings),
+    }
+
+
+@app.get("/api/ui/jobs")
+async def ui_list_jobs(
+    q: str = Query("", max_length=200),
+    filter: str = Query("all"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    sort: str = Query("created"),
+) -> dict[str, Any]:
+    """UI task list: keyword search + status filter + pagination with stats."""
+    settings = load_settings()
+    manager = get_job_manager(settings)
+    if filter not in {"all", "active", "done", "attention", "queued", "running", "completed", "failed", "cancelled"}:
+        raise HTTPException(status_code=400, detail="invalid filter")
+    if sort not in {"created", "updated"}:
+        raise HTTPException(status_code=400, detail="invalid sort")
+    payload = manager.query_jobs(
+        page=page,
+        page_size=page_size,
+        query=q,
+        status_filter=filter,
+        sort=sort,
+    )
+    stats = manager.stats()
+    with manager.lock:
+        stats["attention"] = sum(
+            1
+            for record in manager.records.values()
+            if record.status == "failed" or (record.status == "completed" and _record_is_degraded(record))
+        )
+    return {"ok": True, "filter": filter, "sort": sort, "stats": stats, **payload}
 
 
 @app.get("/api/jobs")
@@ -1103,31 +1495,130 @@ async def bilibili_auth_logout() -> dict[str, Any]:
     return {"ok": bool(payload.get("ok")), "logout": payload}
 
 
+# File types that are safe to render inline on the application origin.  Everything
+# else (HTML/SVG/XML/scripts/CSS, executables and unknown extensions) is always
+# served as a download with ``application/octet-stream`` + ``nosniff`` so that an
+# uploaded or generated file can never execute script in the app's origin
+# (SEC-02).  Markdown, JSON and transcripts are deliberately plain text.
+_SAFE_INLINE_MEDIA_TYPES: dict[str, str] = {
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+    ".markdown": "text/plain; charset=utf-8",
+    ".json": "application/json",
+    ".jsonl": "text/plain; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8",
+    ".tsv": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".srt": "text/plain; charset=utf-8",
+    ".vtt": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+}
+_WINDOWS_DEVICE_NAME_RE = re.compile(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$")
+_FILE_RESPONSE_HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+
+
+def _reject_unsafe_path_text(raw_path: str) -> str:
+    """Validate the textual form of a caller supplied local path.
+
+    UNC shares (``\\\\host\\share``), the Windows device/extended-length
+    namespaces (``\\\\.\\``, ``\\\\?\\``), embedded NUL bytes and DOS device
+    names (``CON``, ``NUL``...) are rejected with 400 before the filesystem is
+    touched.
+    """
+    text = str(raw_path or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="path is required")
+    if "\x00" in text or "\r" in text or "\n" in text:
+        raise HTTPException(status_code=400, detail="invalid path")
+    if text.startswith("\\\\") or text.startswith("//"):
+        raise HTTPException(status_code=400, detail="UNC and device paths are not allowed")
+    parts = re.split(r"[\\/]+", text)
+    if any(_WINDOWS_DEVICE_NAME_RE.match(part) for part in parts if part):
+        raise HTTPException(status_code=400, detail="device paths are not allowed")
+    return text
+
+
+def _resolve_path_within_data_dir(raw_path: str, data_dir: Path) -> Path:
+    """Resolve ``raw_path`` (following symlinks/junctions) and require it inside ``data_dir``.
+
+    ``Path.resolve`` / ``is_file`` / ``is_dir`` errors (for example an unreachable
+    UNC host or a symlink loop) become 400 instead of an unhandled 500, and a
+    symlink/junction that points outside the data directory resolves to its
+    target and is then refused with 403.
+    """
+    text = _reject_unsafe_path_text(raw_path)
+    try:
+        data_root = data_dir.expanduser().resolve(strict=False)
+        resolved = Path(text).expanduser().resolve(strict=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail="invalid path") from exc
+    try:
+        resolved.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="forbidden path") from exc
+    return resolved
+
+
 @app.get("/files")
 async def download_file(path: str) -> FileResponse:
     settings = load_settings()
-    file_path = Path(path).expanduser().resolve()
-    data_root = settings.data_dir.resolve()
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="file not found")
+    file_path = _resolve_path_within_data_dir(path, settings.data_dir)
     try:
-        file_path.relative_to(data_root)
-    except ValueError as exc:
-        raise HTTPException(status_code=403, detail="forbidden path") from exc
-    return FileResponse(file_path)
+        is_file = file_path.is_file()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="invalid path") from exc
+    if not is_file:
+        raise HTTPException(status_code=404, detail="file not found")
+    media_type = _SAFE_INLINE_MEDIA_TYPES.get(file_path.suffix.lower())
+    if media_type:
+        # Safe, non-executable types only: plain text / JSON / raster images / media.
+        return FileResponse(
+            file_path,
+            media_type=media_type,
+            filename=file_path.name,
+            content_disposition_type="inline",
+            headers=_FILE_RESPONSE_HEADERS,
+        )
+    # HTML, SVG, XML, JS, CSS, PDFs, executables and anything unknown: never inline.
+    return FileResponse(
+        file_path,
+        media_type="application/octet-stream",
+        filename=file_path.name,
+        content_disposition_type="attachment",
+        headers=_FILE_RESPONSE_HEADERS,
+    )
 
 
 @app.post("/api/open-folder")
 async def open_folder(path: str) -> dict[str, Any]:
     settings = load_settings()
-    folder_path = Path(path).expanduser().resolve()
-    data_root = settings.data_dir.resolve()
-    if folder_path.is_file():
-        folder_path = folder_path.parent
-    if not folder_path.is_dir():
+    folder_path = _resolve_path_within_data_dir(path, settings.data_dir)
+    try:
+        if folder_path.is_file():
+            folder_path = folder_path.parent
+        is_dir = folder_path.is_dir()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="invalid path") from exc
+    if not is_dir:
         raise HTTPException(status_code=404, detail="folder not found")
     try:
-        folder_path.relative_to(data_root)
+        folder_path.relative_to(settings.data_dir.expanduser().resolve(strict=False))
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="forbidden path") from exc
     command = build_open_folder_command(folder_path)
@@ -1156,6 +1647,7 @@ async def set_default_output_dir(request: Request) -> dict[str, Any]:
 async def set_default_vision_openai(request: Request) -> dict[str, Any]:
     settings = load_settings()
     form = await request.form()
+    preferred_vision = load_preferred_vision_openai(settings)
     payload = {
         "vision_api_base": _clean_form_value(form.get("vision_api_base")),
         "vision_api_path": _clean_form_value(form.get("vision_api_path")) or "/v1/chat/completions",
@@ -1167,14 +1659,27 @@ async def set_default_vision_openai(request: Request) -> dict[str, Any]:
     }
     if not payload["vision_api_base"]:
         raise HTTPException(status_code=400, detail="vision_api_base is required")
+    # The legacy form no longer receives the stored key (SEC-04); a blank key
+    # field means "keep the key that is already saved".
+    if not payload["vision_api_key"]:
+        payload["vision_api_key"] = _clean_form_value(preferred_vision.get("vision_api_key")) or None
     save_preferred_vision_openai(settings, payload)
-    return {"ok": True, **payload}
+    bridge = _catalog_bridge_vision(
+        settings,
+        api_base=payload.get("vision_api_base"),
+        model=payload.get("vision_model"),
+        protocol_value=_clean_form_value(form.get("vision_protocol")),
+    )
+    response_payload = {key: value for key, value in payload.items() if key != "vision_api_key"}
+    response_payload["has_vision_api_key"] = bool(payload.get("vision_api_key"))
+    return {"ok": True, **response_payload, **bridge}
 
 
 @app.post("/api/preferences/summary-openai")
 async def set_default_summary_openai(request: Request) -> dict[str, Any]:
     settings = load_settings()
     form = await request.form()
+    preferred_summary = load_preferred_summary_openai(settings)
     payload = {
         "summary_provider_id": _clean_form_value(form.get("summary_provider_id")) or "manual",
         "summary_provider_name": _clean_form_value(form.get("summary_provider_name")) or "Manual provider",
@@ -1186,8 +1691,19 @@ async def set_default_summary_openai(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="summary_api_base is required")
     if not payload["summary_model"]:
         raise HTTPException(status_code=400, detail="summary_model is required")
+    # Blank key field = keep the already-saved key; keys are never echoed back.
+    if not payload["summary_api_key"]:
+        payload["summary_api_key"] = _clean_form_value(preferred_summary.get("summary_api_key")) or None
     save_preferred_summary_openai(settings, payload)
-    return {"ok": True, **payload}
+    bridge = _catalog_bridge_summary(
+        settings,
+        base_url=payload.get("summary_api_base"),
+        model=payload.get("summary_model"),
+        provider_id=payload.get("summary_provider_id"),
+    )
+    response_payload = {key: value for key, value in payload.items() if key != "summary_api_key"}
+    response_payload["has_summary_api_key"] = bool(payload.get("summary_api_key"))
+    return {"ok": True, **response_payload, **bridge}
 
 
 @app.get("/api/preferences/summary-providers")
@@ -1224,7 +1740,8 @@ async def select_summary_provider(request: Request) -> dict[str, Any]:
     provider = select_managed_summary_provider(settings, provider_id)
     if not provider:
         raise HTTPException(status_code=404, detail="provider not found")
-    return {"ok": True, "selected_id": provider.id, "selected": provider.to_payload()}
+    bridge = _catalog_bridge_summary(settings, base_url=provider.base_url, model=provider.model, provider_id=provider.id)
+    return {"ok": True, "selected_id": provider.id, "selected": provider.to_payload(), **bridge}
 
 
 @app.delete("/api/preferences/summary-providers/{provider_id}")
@@ -1236,16 +1753,152 @@ async def delete_summary_provider(provider_id: str) -> dict[str, Any]:
     return {"ok": True, **summary_provider_preferences_payload(settings)}
 
 
+def _catalog_admin_for_bridges(settings: Settings):
+    """Return an AdminService when a readable catalog file exists, else None."""
+    path = getattr(settings, "models_config_path", None)
+    if not path or not Path(path).exists():
+        return None
+    try:
+        from .model_config.admin import AdminService
+
+        admin = AdminService(repo_root=settings.repo_root, catalog_path=path, environ=os.environ)
+        loaded = admin.load()
+        if loaded.mode != "catalog" or loaded.catalog is None:
+            return None
+        return admin
+    except Exception:  # noqa: BLE001 - bridges never break legacy endpoints
+        return None
+
+
+def _catalog_bridge_summary(settings: Settings, *, base_url: str | None, model: str | None, provider_id: str | None = None, reasoning: str | None = None) -> dict[str, Any]:
+    admin = _catalog_admin_for_bridges(settings)
+    if admin is None:
+        return {"catalog_bridge": "not_configured"}
+    catalog = admin.load().catalog
+    if catalog is None:
+        return {"catalog_bridge": "not_configured"}
+    target = str(base_url or "").strip().rstrip("/")
+    model_id = str(model or "").strip()
+    match = None
+    for provider in catalog.providers:
+        if not provider.enabled or str(provider.base_url or "").strip().rstrip("/") != target:
+            continue
+        for item in provider.models:
+            if item.enabled and item.id == model_id:
+                match = (provider, item)
+                break
+        if match:
+            break
+    if match is None:
+        return {"catalog_bridge": "unmatched"}
+    provider_obj, model_obj = match
+    ref = f"{provider_obj.id}/{model_obj.id}"
+    level = reasoning or "off"
+    try:
+        result = admin.select("summary", ref, reasoning=level)
+        return {"catalog_bridge": "updated", "model_ref": ref, "revision": result.get("revision")}
+    except Exception as exc:  # noqa: BLE001
+        return {"catalog_bridge": "error", "error_type": type(exc).__name__}
+
+
+def _catalog_bridge_vision(settings: Settings, *, api_base: str | None, model: str | None, protocol_value: str | None = None) -> dict[str, Any]:
+    admin = _catalog_admin_for_bridges(settings)
+    if admin is None:
+        return {"catalog_bridge": "not_configured"}
+    catalog = admin.load().catalog
+    if catalog is None:
+        return {"catalog_bridge": "not_configured"}
+    target = str(api_base or "").strip().rstrip("/")
+    model_id = str(model or "").strip()
+    wanted_protocol = None
+    if isinstance(protocol_value, str) and protocol_value.strip():
+        from .model_config.schema import canonical_protocol
+
+        wanted_protocol = canonical_protocol(protocol_value)
+    match = None
+    for provider in catalog.providers:
+        if not provider.enabled or str(provider.base_url or "").strip().rstrip("/") != target:
+            continue
+        if wanted_protocol is not None and provider.protocol != wanted_protocol:
+            continue
+        for item in provider.models:
+            if item.enabled and item.id == model_id:
+                match = (provider, item)
+                break
+        if match:
+            break
+    if match is None:
+        return {"catalog_bridge": "unmatched"}
+    provider_obj, model_obj = match
+    ref = f"{provider_obj.id}/{model_obj.id}"
+    try:
+        result = admin.select("vision", ref, reasoning="off")
+        return {"catalog_bridge": "updated", "model_ref": ref, "revision": result.get("revision")}
+    except Exception as exc:  # noqa: BLE001
+        return {"catalog_bridge": "error", "error_type": type(exc).__name__}
+
+
+def _diagnose_via_models_gateway(settings: Settings, purpose: str) -> dict[str, Any] | None:
+    """Use the catalog-selected model/protocol for the old diagnostics endpoints.
+
+    Returns None when no catalog selection applies (legacy OpenAI-form path is kept).
+    """
+    admin = _catalog_admin_for_bridges(settings)
+    if admin is None:
+        return None
+    try:
+        from .agent.service import models_test_payload
+
+        view = admin.catalog_view(llm_max_chars=int(getattr(settings, "llm_max_chars", 8000) or 8000))
+        if not (view.get("resolved") or {}).get(purpose):
+            return None
+        result = models_test_payload(settings, purpose)
+    except Exception:  # noqa: BLE001 - fall back to the legacy form path on surprises
+        return None
+    if not isinstance(result, dict):
+        return None
+    error = result.get("error") if isinstance(result.get("error"), dict) else {}
+    if error.get("code") == "no_model_selected":
+        return None
+    ok = bool(result.get("ok"))
+    message = str(result.get("text_preview") or "") if ok else str(error.get("message") or "model diagnostic failed")
+    return {
+        "ok": ok,
+        "status_code": (200 if ok else error.get("http_status")),
+        "elapsed_ms": int(result.get("latency_ms") or 0),
+        "message": message,
+        "protocol": result.get("protocol"),
+        "model_ref": result.get("model_ref"),
+        "reasoning": result.get("reasoning"),
+        "latency_ms": int(result.get("latency_ms") or 0),
+        "text_preview": result.get("text_preview"),
+        "usage": result.get("usage"),
+        "deprecated": True,
+        "use": "/api/models/diagnostics",
+        "diagnostic_path": "models_gateway",
+    }
+
+
 @app.post("/api/diagnostics/vision-openai")
 async def diagnose_vision_openai(request: Request) -> dict[str, Any]:
     settings = load_settings()
     form = await request.form()
-    config = _diagnostic_vision_config(settings, form)
+    explicit_legacy = any(
+        _clean_form_value(form.get(key))
+        for key in ("vision_api_base", "vision_api_path", "vision_model", "vision_api_key", "vision_api_config_id")
+    )
+    if not explicit_legacy:
+        via_gateway = await run_in_threadpool(_diagnose_via_models_gateway, settings, "vision")
+        if via_gateway is not None:
+            return via_gateway
+    # Explicit old-form fields (or the legacy fallback when no catalog selection applies) send the
+    # legacy OpenAI-compatible shape using the form's own base/model/key - never catalog-injected.
+    config = _diagnostic_vision_config(settings, form, pure_legacy=explicit_legacy)
     if not config.api_base:
         raise HTTPException(status_code=400, detail="vision_api_base is required")
     if not config.model:
         raise HTTPException(status_code=400, detail="vision_model is required")
-    return _diagnose_openai_chat(
+    legacy_result = _diagnose_openai_chat(
         base_url=config.api_base,
         api_key=config.api_key,
         model=config.model,
@@ -1264,16 +1917,34 @@ async def diagnose_vision_openai(request: Request) -> dict[str, Any]:
         api_path=config.api_path or "/v1/chat/completions",
         timeout=config.timeout or 20,
     )
+    return {
+        **legacy_result,
+        "deprecated": True,
+        "use": "/api/models/diagnostics",
+        "protocol": "openai_chat",
+        "model_ref": None,
+        "diagnostic_path": "legacy_openai_form" if explicit_legacy else "legacy_openai_default",
+    }
 
 
 @app.post("/api/diagnostics/summary-openai")
 async def diagnose_summary_openai(request: Request) -> dict[str, Any]:
     settings = load_settings()
     form = await request.form()
-    config = _diagnostic_summary_config(settings, form)
+    explicit_legacy = any(
+        _clean_form_value(form.get(key))
+        for key in ("summary_api_base", "summary_model", "summary_api_key", "summary_provider_id")
+    )
+    if not explicit_legacy:
+        via_gateway = await run_in_threadpool(_diagnose_via_models_gateway, settings, "summary")
+        if via_gateway is not None:
+            return via_gateway
+    # Explicit old-form fields are pure legacy OpenAI-compatible (their own base/model/key/protocol);
+    # a catalog selection must not override them with another endpoint/model/protocol.
+    config = _diagnostic_summary_config(settings, form, pure_legacy=explicit_legacy)
     if not config:
         raise HTTPException(status_code=400, detail="summary_api_base is required")
-    return _diagnose_openai_chat(
+    legacy_result = _diagnose_openai_chat(
         base_url=config.base_url,
         api_key=config.api_key,
         model=config.model,
@@ -1283,6 +1954,14 @@ async def diagnose_summary_openai(request: Request) -> dict[str, Any]:
         ],
         timeout=20,
     )
+    return {
+        **legacy_result,
+        "deprecated": True,
+        "use": "/api/models/diagnostics",
+        "protocol": getattr(config, "protocol", "openai_chat") or "openai_chat",
+        "model_ref": None,
+        "diagnostic_path": "legacy_openai_form" if explicit_legacy else "legacy_openai_default",
+    }
 
 
 async def _collect_request_values(request: Request, settings: Settings) -> dict[str, Any]:
@@ -1342,6 +2021,13 @@ def _collect_base_request_values(form: Any, settings: Settings) -> dict[str, Any
         "vision_timeout": _clean_form_value(form.get("vision_timeout")) or preferred_vision_openai.get("vision_timeout"),
         "vision_sample_ms": _clean_form_value(form.get("vision_sample_ms")),
         "vision_min_duration_ms": _clean_form_value(form.get("vision_min_duration_ms")),
+        "llm_max_chars": _clean_form_value(form.get("llm_max_chars")),
+        "summary_model_ref": _clean_form_value(form.get("summary_model_ref")),
+        "calibration_model_ref": _clean_form_value(form.get("calibration_model_ref")),
+        "vision_model_ref": _clean_form_value(form.get("vision_model_ref")),
+        "summary_reasoning": _clean_form_value(form.get("summary_reasoning")),
+        "calibration_reasoning": _clean_form_value(form.get("calibration_reasoning")),
+        "vision_reasoning": _clean_form_value(form.get("vision_reasoning")),
         "summary_provider_id": job_summary_openai.get("summary_provider_id"),
         "summary_provider_name": job_summary_openai.get("summary_provider_name"),
         "summary_api_base": job_summary_openai.get("summary_api_base"),
@@ -1478,18 +2164,160 @@ def _collect_sources_from_form(form: Any) -> list[str]:
     return sources
 
 
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+DEFAULT_MAX_UPLOAD_BYTES = 256 * 1024 * 1024  # 256 MiB; override with VIVID_WEB_UPLOAD_MAX_BYTES
+_MAX_UPLOAD_FILENAME_CHARS = 120
+# Only real video/audio files may be uploaded as task media (F-UI-05): the same
+# set the pipeline recognises as media (``MEDIA_EXTS``) — mp4/mkv/mov/webm/avi/
+# flv/m4v and mp3/wav/m4a/flac/aac/ogg.
+_ALLOWED_UPLOAD_EXTENSIONS = frozenset(ext.lstrip(".").lower() for ext in MEDIA_EXTS)
+# Web-active content is never accepted as an upload (SEC-02): the browser would
+# otherwise have a same-origin file that it can be tricked into rendering.
+_ACTIVE_UPLOAD_EXTENSIONS = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xht",
+        ".shtml",
+        ".svg",
+        ".svgz",
+        ".xml",
+        ".xsl",
+        ".xslt",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".swf",
+        ".hta",
+        ".mhtml",
+        ".mht",
+    }
+)
+_ACTIVE_MARKUP_PREFIXES = (
+    "<!doctype html",
+    "<html",
+    "<head",
+    "<body",
+    "<script",
+    "<svg",
+    "<?xml",
+    "<iframe",
+    "<object",
+    "<embed",
+    "<style",
+    "<math",
+    "<frameset",
+    "<?php",
+)
+
+
+def _max_upload_bytes() -> int:
+    """Configured upload ceiling in bytes (env override, otherwise the module default)."""
+    raw = str(os.environ.get("VIVID_WEB_UPLOAD_MAX_BYTES", "") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return DEFAULT_MAX_UPLOAD_BYTES
+
+
+def _looks_like_active_markup(sample: bytes) -> bool:
+    """True when the first bytes look like HTML/SVG/XML/script markup."""
+    if not sample:
+        return False
+    head = sample[:2048]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    text = head.decode("utf-8", errors="ignore").lstrip("\x00\t\r\n\f \ufeff").lower()
+    if not text.startswith("<"):
+        return False
+    return any(text.startswith(prefix) for prefix in _ACTIVE_MARKUP_PREFIXES)
+
+
+def _discard_partial_upload(target: Path) -> None:
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 async def _save_upload_file(settings: Settings, upload: UploadFile) -> Path:
+    """Persist an uploaded file with a bounded size, safe name and no active content (SEC-02/SEC-07/F-UI-05).
+
+    * The byte count is accumulated while streaming; exceeding the limit raises
+      413 immediately and removes the partially written file.
+    * Only real media extensions (``MEDIA_EXTS``: video/audio) are accepted; other
+      extensions and empty (0 byte) files are rejected with 400 and explicit
+      Chinese messages, and no file or job is left behind.
+    * HTML/SVG/XML/script/CSS uploads are rejected by extension and by content
+      sniffing of the first chunk (400) before they can be stored.
+    * Filesystem errors (long names, disk errors, ...) become 400 after cleanup.
+    """
+    raw_name = str(upload.filename or "upload.bin")
+    extension = Path(raw_name.replace("\\", "/").rsplit("/", 1)[-1]).suffix.lower()
+    if extension in _ACTIVE_UPLOAD_EXTENSIONS:
+        await upload.close()
+        raise HTTPException(
+            status_code=400,
+            detail="不接受主动内容文件（HTML/SVG/XML/脚本/CSS 等 active content 上传）；请选择视频或音频文件。",
+        )
+    if extension.lstrip(".") not in _ALLOWED_UPLOAD_EXTENSIONS:
+        await upload.close()
+        shown = f".{extension.lstrip('.')}" if extension else "（无扩展名）"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"不支持的文件类型 {shown}：仅支持常见视频/音频格式"
+                f"（{'、'.join(sorted(MEDIA_EXTS))}），请重新选择文件。"
+            ),
+        )
+    filename = _safe_filename(raw_name)
+    limit = _max_upload_bytes()
+    declared_size = getattr(upload, "size", None)
+    if isinstance(declared_size, int) and declared_size > limit:
+        await upload.close()
+        raise HTTPException(status_code=413, detail=f"uploaded file exceeds the {limit} byte limit")
     uploads_root = settings.data_dir / "web_ui" / "uploads"
-    uploads_root.mkdir(parents=True, exist_ok=True)
-    filename = _safe_filename(upload.filename or "upload.bin")
+    try:
+        uploads_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        await upload.close()
+        raise HTTPException(status_code=400, detail="upload directory is not writable") from exc
     target = uploads_root / f"{uuid4().hex[:12]}-{filename}"
-    with target.open("wb") as stream:
-        while True:
-            chunk = await upload.read(1024 * 1024)
-            if not chunk:
-                break
-            stream.write(chunk)
-    await upload.close()
+    total = 0
+    try:
+        with target.open("wb") as stream:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if total == 0 and _looks_like_active_markup(chunk):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="不接受主动内容文件（HTML/SVG/XML/脚本/CSS 等 active content 上传）；请选择视频或音频文件。",
+                    )
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(status_code=413, detail=f"uploaded file exceeds the {limit} byte limit")
+                stream.write(chunk)
+        if total <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="文件内容为空（0 字节），无法提交。请选择有效的视频或音频文件。",
+            )
+    except HTTPException:
+        _discard_partial_upload(target)
+        raise
+    except OSError as exc:
+        _discard_partial_upload(target)
+        raise HTTPException(status_code=400, detail="uploaded file could not be saved") from exc
+    finally:
+        await upload.close()
     return target
 
 
@@ -1505,6 +2333,11 @@ def _settings_defaults(
     selected_config = vision_store.get_api_config(settings.vision_api_config_id)
     selected_prompt = vision_store.get_prompt(settings.vision_prompt_id)
     default_summary_openai = _default_summary_openai_values(settings)
+    # SEC-04: key values never leave the server through bootstrap/defaults.  The
+    # legacy form only needs to know whether a key is already stored; it submits
+    # a blank key field to keep using the saved one.
+    has_vision_api_key = bool(_text_or_none(preferred_vision_openai.get("vision_api_key")) or _text_or_none(settings.vision_api_key))
+    has_summary_api_key = bool(_text_or_none(preferred_summary_openai.get("summary_api_key")))
     return {
         "data_dir": str(preferred_output_dir or settings.data_dir),
         "output_format": settings.default_format,
@@ -1518,7 +2351,7 @@ def _settings_defaults(
         "vision_prompt_id": settings.vision_prompt_id,
         "vision_api_base": preferred_vision_openai.get("vision_api_base") or (selected_config.api_base if selected_config else settings.vision_api_base),
         "vision_api_path": preferred_vision_openai.get("vision_api_path") or (selected_config.api_path if selected_config else settings.vision_api_path) or "/v1/chat/completions",
-        "vision_api_key": preferred_vision_openai.get("vision_api_key") or settings.vision_api_key,
+        "has_vision_api_key": has_vision_api_key,
         "vision_model": preferred_vision_openai.get("vision_model") or (selected_config.model if selected_config else settings.vision_model),
         "transcribe_timeout": settings.transcribe_timeout,
         "ocr_timeout": settings.ocr_timeout,
@@ -1530,7 +2363,7 @@ def _settings_defaults(
         "summary_provider_id": preferred_summary_openai.get("summary_provider_id") or default_summary_openai.get("summary_provider_id"),
         "summary_provider_name": preferred_summary_openai.get("summary_provider_name") or default_summary_openai.get("summary_provider_name"),
         "summary_api_base": preferred_summary_openai.get("summary_api_base") or default_summary_openai.get("summary_api_base"),
-        "summary_api_key": preferred_summary_openai.get("summary_api_key"),
+        "has_summary_api_key": has_summary_api_key,
         "summary_model": preferred_summary_openai.get("summary_model") or default_summary_openai.get("summary_model"),
         "keep_files": True,
     }
@@ -1583,6 +2416,8 @@ def _options_payload(settings: Settings) -> dict[str, Any]:
         "vision_prompts": vision_store.to_prompt_payload(),
         "transcription_presets": transcription_store.to_payload(),
         "summary_providers": summary_provider_preferences_payload(settings),
+        "model_reasoning_levels": ["off", "low", "medium", "high", "xhigh", "max"],
+        "models_summary": models_summary_for_bootstrap(settings).get("summary"),
     }
 
 
@@ -1620,13 +2455,26 @@ def _job_data_paths_from_result(result: OrchestratorResult, values: dict[str, An
     return _dedupe_text(paths)
 
 
-def _job_data_paths_from_result_payload(result: dict[str, Any], values: dict[str, Any]) -> list[str]:
+def _job_data_paths_from_result_payload(
+    result: dict[str, Any],
+    values: dict[str, Any],
+    *,
+    worker_dir: Path | str | None = None,
+) -> list[str]:
     paths: list[str] = []
     files = result.get("files") if isinstance(result.get("files"), dict) else {}
     for value in files.values():
         if value:
             paths.append(str(value))
     _append_upload_source_data_path(paths, values)
+    # The per-job worker scratch directory (input/events/result/stdout/stderr)
+    # is internal temporary state, not a result file: keep it in the recorded
+    # deletion set so a successful job is cleaned exactly like a failed one
+    # (previously this overwrite dropped the worker_dir recorded by the
+    # "preparing" event, leaving result.json — a full copy of the transcript
+    # and summary — on disk after delete_files=true; F-RS-01).
+    if worker_dir is not None and _text_or_none(str(worker_dir)):
+        paths.append(str(worker_dir))
     return _dedupe_text(paths)
 
 
@@ -1715,6 +2563,13 @@ def _public_request(values: dict[str, Any]) -> dict[str, Any]:
         "vision_timeout",
         "vision_sample_ms",
         "vision_min_duration_ms",
+        "llm_max_chars",
+        "summary_model_ref",
+        "calibration_model_ref",
+        "vision_model_ref",
+        "summary_reasoning",
+        "calibration_reasoning",
+        "vision_reasoning",
         "summary_provider_id",
         "summary_provider_name",
         "summary_api_base",
@@ -1759,6 +2614,26 @@ def _job_matches_query(record: WebJobRecord, keyword: str) -> bool:
     return keyword in " ".join(str(value or "").lower() for value in haystack)
 
 
+def _record_is_degraded(record: WebJobRecord) -> bool:
+    """Best-effort degraded flag from a completed Web job's result payload."""
+    result = record.result if isinstance(record.result, dict) else {}
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    degradation = summary.get("degradation") if isinstance(summary.get("degradation"), dict) else {}
+    if not degradation:
+        return str(summary.get("provider") or "").strip() == "rule-based fallback"
+    return bool(degradation.get("degraded"))
+
+
+def _record_matches_ui_filter(record: WebJobRecord, status_filter: str) -> bool:
+    if status_filter == "active":
+        return record.status in {"queued", "running"}
+    if status_filter == "done":
+        return record.status == "completed"
+    if status_filter == "attention":
+        return record.status == "failed" or (record.status == "completed" and _record_is_degraded(record))
+    return record.status == status_filter
+
+
 def _refresh_summary_provider_for_rerun(settings: Settings, values: dict[str, Any]) -> dict[str, Any]:
     refreshed = dict(values)
     for key in (
@@ -1790,7 +2665,7 @@ def _job_secret_values(values: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _diagnostic_vision_config(settings: Settings, form: Any):
+def _diagnostic_vision_config(settings: Settings, form: Any, *, pure_legacy: bool = False):
     preferred_vision_openai = load_preferred_vision_openai(settings)
     selected_config_id = (
         _clean_form_value(form.get("vision_api_config_id"))
@@ -1811,14 +2686,24 @@ def _diagnostic_vision_config(settings: Settings, form: Any):
         "vision_timeout": _clean_form_value(form.get("vision_timeout"))
         or preferred_vision_openai.get("vision_timeout"),
     }
-    return build_vision_request_config(build_runtime_options(settings, values))
+    options = build_runtime_options(settings, values)
+    if pure_legacy:
+        # Explicit old-form diagnostics keep the legacy OpenAI-compatible path: the catalog
+        # selection must never replace the form's own base/model/protocol/key.
+        options.models_config_path = None
+    return build_vision_request_config(options)
 
 
-def _diagnostic_summary_config(settings: Settings, form: Any):
+def _diagnostic_summary_config(settings: Settings, form: Any, *, pure_legacy: bool = False):
     preferred_summary_openai = load_preferred_summary_openai(settings)
     values = {"source": "__diagnostic__", **_diagnostic_summary_values(form, preferred_summary_openai, settings)}
     _validate_summary_openai_values(values)
-    providers = build_summary_provider_configs(build_runtime_options(settings, values))
+    options = build_runtime_options(settings, values)
+    if pure_legacy:
+        # Explicit old-form diagnostics are pure legacy OpenAI-compatible configs; do not let a
+        # catalog selection inject its base_url/model/protocol (F-A-16-LEGACY).
+        options.models_config_path = None
+    providers = build_summary_provider_configs(options)
     if providers:
         return providers[0]
     base_url = _text_or_none(values.get("summary_api_base"))
@@ -1924,13 +2809,34 @@ def _diagnose_openai_chat(
 
 
 def _join_openai_chat_url(base_url: str, api_path: str | None = None) -> str:
+    """Compose the OpenAI-compatible chat URL without duplicating shared path segments.
+
+    Handles form defaults such as base ``http://host/v1`` + ``/v1/chat/completions`` and
+    base ``http://host/v1/chat/completions`` + the same default path (previously produced
+    ``/v1/v1/chat/completions`` or a doubled suffix in the legacy vision diagnostic).
+    """
     path = (api_path or "").strip()
     if path.startswith("http://") or path.startswith("https://"):
         return path
-    base = base_url.rstrip("/")
+    base = (base_url or "").rstrip("/")
     if not path:
         return chat_completions_url(base)
-    return base + "/" + path.lstrip("/")
+    path_clean = path.lstrip("/")
+    if base.endswith("/" + path_clean):
+        return chat_completions_url(base)
+    base_path_only = base.split("://", 1)[-1]
+    base_segments = base.split("/")
+    path_segments = path_clean.split("/")
+    overlap = 0
+    for size in range(min(len(path_segments), len(base_segments) - 1), 0, -1):
+        # Only overlap on the URL path portion (never swallow the scheme/host).
+        tail = base_segments[-size:]
+        if all("." not in seg or seg == path_segments[index] for index, seg in enumerate(tail)):
+            if tail == path_segments[:size]:
+                overlap = size
+                break
+    joined = base + ("/" + "/".join(path_segments[overlap:]) if overlap else "/" + path_clean)
+    return chat_completions_url(joined)
 
 
 def _post_diagnostic_openai_chat(
@@ -2623,6 +3529,11 @@ def _render_index() -> str:
         if (!field || value === null || value === undefined) continue;
         field.value = String(value);
       }
+      // API keys are never sent to the browser (SEC-04); only whether one is stored.
+      const visionKey = document.querySelector('[name="vision_api_key"]');
+      if (visionKey) visionKey.placeholder = defaults.has_vision_api_key ? "已保存（留空沿用已存密钥）" : "sk-...";
+      const summaryKey = document.querySelector('[name="summary_api_key"]');
+      if (summaryKey) summaryKey.placeholder = defaults.has_summary_api_key ? "已保存（留空沿用已存密钥）" : "sk-...";
     }
 
     function bindDropzone() {
@@ -2812,14 +3723,23 @@ def _render_index() -> str:
           <div class="hint truncate">${escapeHtml(job.source || "")}</div>
           <div class="hint">${escapeHtml(job.updated_at || "")}</div>
           <div class="job-actions">
-            ${job.can_retry ? `<button type="button" class="secondary" onclick="event.stopPropagation(); retryJob('${escapeAttr(job.job_id)}', collectRetryOverrides()); return false;">重跑</button>` : ""}
-            ${job.status !== "running" ? `<button type="button" class="secondary" onclick="event.stopPropagation(); deleteJob('${escapeAttr(job.job_id)}'); return false;">删除数据</button>` : ""}
+            ${job.can_retry ? `<button type="button" class="secondary" data-job-action="retry">重跑</button>` : ""}
+            ${job.status !== "running" ? `<button type="button" class="secondary" data-job-action="delete">删除数据</button>` : ""}
           </div>
         `;
         const checkbox = item.querySelector('input[type="checkbox"]');
         checkbox.addEventListener("click", (event) => event.stopPropagation());
         checkbox.addEventListener("change", (event) => {
           toggleSelectedJob(job.job_id, event.target.checked);
+        });
+        item.querySelectorAll("[data-job-action]").forEach((button) => {
+          button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            const action = button.dataset.jobAction;
+            if (action === "retry") retryJob(job.job_id, collectRetryOverrides());
+            else if (action === "delete") deleteJob(job.job_id);
+          });
         });
         item.addEventListener("click", () => loadJob(job.job_id, true));
         container.appendChild(item);
@@ -2849,9 +3769,9 @@ def _render_index() -> str:
       lines.push(`<div class="hint">进度：${Number(job.progress || 0)}%${job.queue_position ? ` · 队列第 ${job.queue_position} 位` : ""}</div>`);
       lines.push(`<div class="hint">状态说明：${escapeHtml(job.message || "")}</div>`);
       lines.push(`<div class="links">
-        ${job.can_retry ? `<a href="#" onclick="retryJob('${escapeAttr(job.job_id)}', collectRetryOverrides()); return false;">重试</a>` : ""}
-        ${job.can_cancel ? `<a href="#" onclick="cancelJob('${escapeAttr(job.job_id)}'); return false;">终止任务</a>` : ""}
-        <a href="#" onclick="deleteJob('${escapeAttr(job.job_id)}'); return false;">删除历史和数据</a>
+        ${job.can_retry ? `<a href="#" data-job-action="retry" data-job-id="${escapeAttr(job.job_id)}">重试</a>` : ""}
+        ${job.can_cancel ? `<a href="#" data-job-action="cancel" data-job-id="${escapeAttr(job.job_id)}">终止任务</a>` : ""}
+        <a href="#" data-job-action="delete" data-job-id="${escapeAttr(job.job_id)}">删除历史和数据</a>
       </div>`);
       if (job.can_continue && (job.available_resume_stages || []).length) {
         const options = (job.available_resume_stages || [])
@@ -2862,7 +3782,7 @@ def _render_index() -> str:
             <label style="min-width:180px;">继续阶段
               <select id="resume-stage-select">${options}</select>
             </label>
-            <button type="button" class="secondary" style="width:auto;" onclick="continueJob('${escapeAttr(job.job_id)}'); return false;">继续任务</button>
+            <button type="button" class="secondary" style="width:auto;" data-job-action="continue" data-job-id="${escapeAttr(job.job_id)}">继续任务</button>
           </div>
         `);
       }
@@ -2887,7 +3807,7 @@ def _render_index() -> str:
         lines.push(`<div class="pre">${escapeHtml(result.transcript.text || "")}</div>`);
         const files = result.files || {};
         if (files.workdir) {
-          lines.push(`<div class="links"><a href="#" onclick="openFolder('${escapeAttr(files.workdir)}'); return false;">打开输出目录</a></div>`);
+          lines.push(`<div class="links"><a href="#" data-job-action="open-folder" data-folder-path="${escapeAttr(files.workdir)}">打开输出目录</a></div>`);
         }
         const links = Object.entries(files)
           .filter(([, value]) => value)
@@ -2896,7 +3816,27 @@ def _render_index() -> str:
         if (links) lines.push(`<div class="links">${links}</div>`);
       }
       container.innerHTML = lines.join("");
+      bindJobDetailActions(container);
       renderEvents(job.events || []);
+    }
+
+    // All legacy job actions are bound with addEventListener and read their
+    // arguments from data-* attributes (never from inline onclick JS strings),
+    // so quotes, backslashes or control characters in ids/paths are inert data.
+    function bindJobDetailActions(container) {
+      container.querySelectorAll("[data-job-action]").forEach((trigger) => {
+        trigger.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const action = trigger.dataset.jobAction;
+          const jobId = trigger.dataset.jobId || state.activeJobId;
+          if (action === "retry") retryJob(jobId, collectRetryOverrides());
+          else if (action === "cancel") cancelJob(jobId);
+          else if (action === "delete") deleteJob(jobId);
+          else if (action === "continue") continueJob(jobId);
+          else if (action === "open-folder") openFolder(trigger.dataset.folderPath || "");
+        });
+      });
     }
 
     function renderEvents(events) {
@@ -3481,9 +4421,35 @@ def _render_index() -> str:
 </html>"""
 
 
-def _safe_filename(filename: str) -> str:
-    cleaned = re.sub(r"[^\w.\-]+", "_", Path(filename).name, flags=re.UNICODE)
-    return cleaned or "upload.bin"
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"}
+)
+
+
+def _safe_filename(filename: str, *, max_length: int = _MAX_UPLOAD_FILENAME_CHARS) -> str:
+    """Reduce an arbitrary client filename to a short, inert basename (SEC-07).
+
+    Path separators (both kinds) are stripped, characters outside
+    ``[A-Za-z0-9_.-]`` (unicode word chars allowed) become underscores, DOS
+    device names are prefixed, trailing dots/spaces are removed and the result
+    is truncated to ``max_length`` characters while keeping the extension.
+    """
+    raw = str(filename or "")
+    basename = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[^\w.\-]+", "_", basename, flags=re.UNICODE).strip(" .") or ""
+    if not cleaned:
+        return "upload.bin"
+    dot = cleaned.rfind(".")
+    if dot > 0:
+        stem, extension = cleaned[:dot], cleaned[dot:][:16]
+    else:
+        stem, extension = cleaned, ""
+    if stem.lower() in _WINDOWS_RESERVED_DEVICE_NAMES or stem.lower().split(".")[0] in _WINDOWS_RESERVED_DEVICE_NAMES:
+        stem = f"upload_{stem}"
+    budget = max(1, int(max_length) - len(extension))
+    stem = stem[:budget].rstrip(" .") or "upload"
+    result = f"{stem}{extension}"
+    return result or "upload.bin"
 
 
 def _checkbox_to_no_keep_files(form: Any) -> bool:
@@ -3544,6 +4510,62 @@ def _delete_job_files(settings: Settings, record: WebJobRecord) -> None:
     candidates = _record_data_path_candidates(record)
     for path in _dedupe_paths(candidates):
         _delete_job_path(settings, path)
+
+
+def _job_worker_dir_path(settings: Settings, job_id: str) -> Path | None:
+    """Return ``data_dir/web_ui/workers/<job_id>`` when ``job_id`` is a plain safe name."""
+    name = str(job_id or "").strip()
+    if not name or name != str(job_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        return None
+    workers_root = (settings.data_dir / "web_ui" / "workers").resolve()
+    candidate = (workers_root / name).resolve()
+    if candidate.parent != workers_root:
+        return None
+    return candidate
+
+
+def _delete_job_worker_dir(settings: Settings, job_id: str) -> None:
+    """Delete one job's internal worker scratch directory (never a user output)."""
+    worker_dir = _job_worker_dir_path(settings, job_id)
+    if worker_dir is None:
+        return
+    _delete_job_path(settings, worker_dir)
+
+
+def _delete_job_uploaded_copy(settings: Settings, record: WebJobRecord) -> None:
+    """Delete only this job's uploaded-input copy under ``data_dir/web_ui/uploads``.
+
+    The user's original file (outside the app data dir) is never referenced by
+    ``record.data_paths`` and is therefore never touched.  Only direct children
+    of the uploads directory that this record lists as its own data are removed.
+    """
+    uploads_root = (settings.data_dir / "web_ui" / "uploads").resolve()
+    for text in record.data_paths or []:
+        value = _text_or_none(text)
+        if not value:
+            continue
+        try:
+            candidate = Path(value).expanduser().resolve()
+        except OSError:
+            continue
+        if candidate.parent != uploads_root or not candidate.is_file():
+            continue
+        _delete_job_path(settings, candidate)
+
+
+def _delete_job_internal_copies(settings: Settings, record: WebJobRecord) -> None:
+    """Remove internal temporary copies of a deleted job regardless of ``delete_files``.
+
+    * the worker scratch directory ``data/web_ui/workers/<job_id>/``
+      (input/events/result/stdout/stderr; result.json is a full result copy), and
+    * the uploaded-input copy ``data/web_ui/uploads/<uuid>-<name>``.
+
+    Final outputs (the job workdir with its artifacts) are handled only by
+    ``_delete_job_files`` when ``delete_files=true``; with ``delete_files=false``
+    they remain on disk.
+    """
+    _delete_job_worker_dir(settings, record.job_id)
+    _delete_job_uploaded_copy(settings, record)
 
 
 def _record_data_path_candidates(record: WebJobRecord) -> list[Path]:
@@ -4300,3 +5322,38 @@ def _job_signature(job: dict[str, Any]) -> tuple[Any, ...]:
         len(events),
         events[-1]["timestamp"] if events else None,
     )
+
+
+# --------------------------------------------------------------------------- new SPA + legacy UI hosting
+@app.get("/legacy", response_class=HTMLResponse)
+async def legacy_index() -> str:
+    """Previous single-page UI kept as a read/write-compatible fallback."""
+    return _render_index()
+
+
+if has_built_ui() and ui_assets_dir().is_dir():
+    app.mount("/assets", StaticFiles(directory=str(ui_assets_dir())), name="web-assets")
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str) -> Any:
+    """Serve the built SPA for client routes; keep API/file namespaces 404."""
+    if full_path.startswith("api/") or full_path in {"api", "files", "openapi.json", "docs", "redoc"}:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if full_path.startswith("assets/") and has_built_ui():
+        assets_root = ui_assets_dir().resolve()
+        candidate = (ui_index_path().parent / full_path).resolve()
+        try:
+            candidate.relative_to(assets_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Not Found") from exc
+        if candidate.is_file():
+            return FileResponse(candidate)
+        raise HTTPException(status_code=404, detail="Not Found")
+    if has_built_ui():
+        return FileResponse(
+            ui_index_path(),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+    raise HTTPException(status_code=404, detail="Not Found")

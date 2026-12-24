@@ -35,6 +35,10 @@ dev = [
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.package-data]
+# Built Vite SPA assets served by app.web / app.web_ui_static (run `npm --prefix web run build`).
+app = ["web_ui_dist/*.html", "web_ui_dist/assets/*"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["app*"]

@@ -1,5 +1,16 @@
 {
+  "selected_id": "cnki",
   "items": [
+    {
+      "id": "cnki",
+      "name": "CNKI",
+      "base_url": "https://coder.cnki.net/KCoder-Claude",
+      "model": "deepseek",
+      "api_key_env": "CNKI_API_KEY",
+      "protocol": "anthropic_messages",
+      "reasoning": "high",
+      "enabled": true
+    },
     {
       "id": "siliconflow",
       "name": "SiliconFlow",

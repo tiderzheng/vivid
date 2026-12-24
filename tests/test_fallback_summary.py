@@ -437,3 +437,159 @@ def test_llm_adapter_uses_second_openai_compatible_provider_after_first_failure(
         ("https://example.com/b", "Bearer sk-b"),
     ]
     assert result.provider == "Provider B model-b"
+
+
+def test_fallback_summary_attaches_rule_based_degradation_metadata():
+    result = fallback_summary("第一句。第二句。第三句。")
+    degradation = result.degradation
+    assert result.provider == "rule-based fallback"
+    assert degradation.degraded is True
+    assert degradation.provider_fallback is True
+    assert degradation.strategy == "rule_based_fallback"
+    assert degradation.truncated is False
+    assert degradation.coverage.complete is True
+    assert degradation.reasons and degradation.reasons[0].code == "summary_provider_failed"
+    payload = result.to_payload()
+    assert payload["provider"] == "rule-based fallback"
+    assert payload["degradation"]["provider_fallback"] is True
+    assert payload["degradation"]["strategy"] == "rule_based_fallback"
+
+
+def test_summary_result_payload_defaults_degradation_from_provider():
+    from app.models.summary import SummaryResult
+
+    ok = SummaryResult(
+        title="t",
+        overview="o",
+        core_points=["a"],
+        controversies=["b"],
+        action_suggestions=["c"],
+        playful_comment="d",
+        provider="test-model",
+    )
+    assert ok.to_payload()["degradation"]["strategy"] == "single_pass"
+    assert ok.to_payload()["degradation"]["degraded"] is False
+
+    fallback = SummaryResult(
+        title="t",
+        overview="o",
+        core_points=["a"],
+        controversies=["b"],
+        action_suggestions=["c"],
+        playful_comment="d",
+        provider="rule-based fallback",
+    )
+    payload = fallback.to_payload()
+    assert payload["degradation"]["degraded"] is True
+    assert payload["degradation"]["provider_fallback"] is True
+    assert payload["degradation"]["strategy"] == "rule_based_fallback"
+
+
+def test_llm_adapter_short_success_reports_single_pass_degradation(monkeypatch):
+    class DummyResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"title":"一句话标题",'
+                                '"overview":"内容概览",'
+                                '"core_points":["观点1","观点2","观点3"],'
+                                '"controversies":["争议1"],'
+                                '"action_suggestions":["建议1","建议2","建议3"],'
+                                '"playful_comment":"俏皮点评"}'
+                            )
+                        }
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: DummyResponse())
+    adapter = LlmAdapter(
+        providers=[
+            SummaryProviderConfig(
+                provider_id="provider-a",
+                provider_name="Provider A",
+                base_url="https://example.com/sf",
+                model="model-a",
+                api_key="sk-demo",
+            )
+        ],
+        llm_max_chars=2000,
+        summary_system_prompt="system-demo",
+        summary_user_prompt="请总结以下内容：\n{transcript}",
+    )
+
+    text = "这里是逐字稿。"
+    result = adapter.summarize(text)
+
+    degradation = result.degradation
+    assert result.provider == "Provider A model-a"
+    assert degradation.strategy == "single_pass"
+    assert degradation.degraded is False
+    assert degradation.provider_fallback is False
+    assert degradation.truncated is False
+    assert degradation.coverage.complete is True
+    assert degradation.coverage.chunks_total == 1
+    assert degradation.coverage.chunks_used == 1
+    assert degradation.coverage.input_chars == len(text)
+    assert degradation.coverage.covered_chars == len(text)
+    assert degradation.reasons == []
+    payload = result.to_payload()
+    assert payload["degradation"] == degradation.to_dict()
+    for field in ("title", "overview", "core_points", "controversies", "action_suggestions", "playful_comment"):
+        assert payload[field], field
+
+
+def test_llm_adapter_short_failure_reports_structured_fallback_event(monkeypatch):
+    events = []
+
+    def fake_post(*args, **kwargs):
+        raise requests.ConnectionError("provider down with Bearer sk-demo-token")
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    adapter = LlmAdapter(
+        providers=[
+            SummaryProviderConfig(
+                provider_id="provider-a",
+                provider_name="Provider A",
+                base_url="https://example.com/sf",
+                model="model-a",
+                api_key="sk-demo-token",
+            )
+        ],
+        llm_max_chars=2000,
+        summary_system_prompt="system-demo",
+        summary_user_prompt="请总结以下内容：\n{transcript}",
+        event_callback=lambda stage, message, data=None: events.append((stage, message, data)),
+    )
+
+    result = adapter.summarize("这里是逐字稿。")
+
+    assert result.provider == "rule-based fallback"
+    assert result.degradation.provider_fallback is True
+    fallback_events = [event for event in events if event[0] == "summary_fallback_used"]
+    assert len(fallback_events) == 1
+    data = fallback_events[0][2]
+    assert data["provider_attempts"][0]["error_type"] == "connection_error"
+    assert "sk-demo-token" not in str(data)
+    assert any(event[0] == "summary_degraded" for event in events)
+
+
+def test_llm_adapter_without_providers_marks_not_configured(monkeypatch):
+    adapter = LlmAdapter(
+        providers=[],
+        llm_max_chars=2000,
+        summary_system_prompt="system-demo",
+        summary_user_prompt="请总结以下内容：\n{transcript}",
+    )
+
+    result = adapter.summarize("这里是逐字稿。")
+
+    assert result.provider == "rule-based fallback"
+    assert [reason.code for reason in result.degradation.reasons] == ["summary_provider_not_configured"]
+    assert result.degradation.coverage.complete is True

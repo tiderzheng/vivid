@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.adapters.ears4 import Ears4Response
 from app.exceptions import VividError
 from app.models.runtime import RuntimeOptions
+from app.models.transcript import TranscriptSegment, build_timeline
 from app.pipeline.acquisition import acquire_transcript
 from app.subsystems.transcription.engine import InternalTranscriptionResult
 from app.subsystems.transcription.models import TranscriptionRequestConfig
@@ -192,6 +194,10 @@ def test_acquire_transcript_uses_internal_ocr_fallback(tmp_path, monkeypatch):
     result = acquire_transcript(options, "local", workdir)
     assert result.text == "ocr ok"
     assert result.acquisition_method == "Internal OCR fallback"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.source == "none"
+    assert result.timeline.reason == "no_segments"
 
 
 def test_acquire_transcript_prefers_ocr_when_requested(tmp_path, monkeypatch):
@@ -405,3 +411,234 @@ def test_acquire_transcript_reports_ocr_failure_reason_before_fallback(tmp_path,
     ocr_failed = [item for item in events if item[0] == "ocr_failed"]
     assert ocr_failed
     assert ocr_failed[0][2]["error"] == "ocr unavailable"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.reason == "no_segments"
+
+
+def test_acquire_transcript_propagates_internal_whisper_timeline_to_result_and_checkpoint(tmp_path, monkeypatch):
+    media_path = tmp_path / "input.mp4"
+    media_path.write_text("x", encoding="utf-8")
+    workdir = tmp_path / "work"
+    audio_path = workdir / "media" / "audio" / "input.wav"
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    audio_path.write_text("wav", encoding="utf-8")
+    segments = [
+        TranscriptSegment(index=0, start_ms=0, end_ms=1000, text="第一段", source="whisper"),
+        TranscriptSegment(index=1, start_ms=1200, end_ms=2000, text="第二段", source="whisper"),
+    ]
+    timeline = build_timeline(segments, source="whisper", media_duration_ms=2100)
+    checkpoints: list[dict] = []
+
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalTranscriptionEngine.transcribe",
+        lambda *_args, **_kwargs: InternalTranscriptionResult(
+            transcript="第一段第二段",
+            audio_path=audio_path,
+            runtime_device="cpu",
+            segments=list(segments),
+            timeline=timeline,
+        ),
+    )
+
+    result = acquire_transcript(
+        _build_options(tmp_path, backend="internal"),
+        "local",
+        workdir,
+        checkpoint_callback=checkpoints.append,
+    )
+
+    assert result.text == "第一段第二段"
+    assert result.segments == segments
+    assert result.timeline == timeline
+    saved = checkpoints[-1]["transcript"]
+    assert saved["schema_version"] == 2
+    assert saved["text"] == "第一段第二段"
+    assert saved["segments"] == [segment.to_dict() for segment in segments]
+    assert saved["timeline"] == timeline.to_dict()
+
+
+def test_acquire_transcript_ears4_marks_timeline_unavailable(tmp_path, monkeypatch):
+    media_path = tmp_path / "input.wav"
+    media_path.write_text("x", encoding="utf-8")
+    options = _build_options(tmp_path, backend="ears4_api")
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.Ears4Adapter.transcribe",
+        lambda *_args, **_kwargs: Ears4Response(transcript="ears4 text"),
+    )
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalTranscriptionEngine.transcribe",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not call internal")),
+    )
+
+    result = acquire_transcript(options, "local", tmp_path / "work")
+
+    assert result.text == "ears4 text"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.source == "none"
+    assert result.timeline.reason == "backend_no_timestamps"
+    assert result.timeline.segment_count == 0
+    assert result.timeline.covered_ms is None
+
+
+def test_acquire_transcript_bilibili_official_subtitle_marks_timeline_unavailable(tmp_path, monkeypatch):
+    workdir = tmp_path / "work"
+    options = _build_options(tmp_path, backend="auto", acquisition_mode="smart")
+    options.source = "https://www.bilibili.com/video/BV1xx"
+
+    class FakeBilibiliAdapter:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def export_subtitles(self, *_args, **_kwargs):
+            return "官方字幕"
+
+    monkeypatch.setattr("app.pipeline.acquisition.BilibiliAdapter", FakeBilibiliAdapter)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.create_media_path",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not download media")),
+    )
+
+    result = acquire_transcript(options, "bilibili", workdir)
+
+    assert result.text == "官方字幕"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.source == "none"
+    assert result.timeline.reason == "backend_no_timestamps"
+
+
+def test_acquire_transcript_internal_ocr_maps_entries_to_segments(tmp_path, monkeypatch):
+    media_path = tmp_path / "input.mp4"
+    media_path.write_text("x", encoding="utf-8")
+    workdir = tmp_path / "work"
+    options = _build_options(tmp_path, backend="auto", acquisition_mode="prefer_ocr")
+    entries = [
+        SimpleNamespace(start=0, end=1000, text="第一句"),
+        SimpleNamespace(start=1000, end=1800, text="第二句"),
+    ]
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalVisionEngine.extract_text",
+        lambda *_args, **_kwargs: SimpleNamespace(transcript="第一句\n第二句", entries=entries),
+    )
+
+    result = acquire_transcript(options, "local", workdir)
+
+    assert result.text == "第一句\n第二句"
+    assert result.acquisition_method == "Preferred OCR"
+    assert [
+        (segment.index, segment.start_ms, segment.end_ms, segment.text, segment.source)
+        for segment in result.segments
+    ] == [
+        (0, 0, 1000, "第一句", "ocr"),
+        (1, 1000, 1800, "第二句", "ocr"),
+    ]
+    assert result.timeline.status == "available"
+    assert result.timeline.source == "ocr"
+    assert result.timeline.unit == "milliseconds"
+    assert result.timeline.segment_count == 2
+    assert result.timeline.covered_ms == 1800
+
+
+def test_acquire_transcript_internal_ocr_fallback_keeps_entries_timeline(tmp_path, monkeypatch):
+    media_path = tmp_path / "input.mp4"
+    media_path.write_text("x", encoding="utf-8")
+    workdir = tmp_path / "work"
+    options = _build_options(tmp_path, backend="internal")
+    entries = [SimpleNamespace(start=0, end=900, text="回退字幕")]
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalTranscriptionEngine.transcribe",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("internal failed")),
+    )
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalVisionEngine.extract_text",
+        lambda *_args, **_kwargs: SimpleNamespace(transcript="回退字幕", entries=entries),
+    )
+
+    result = acquire_transcript(options, "local", workdir)
+
+    assert result.text == "回退字幕"
+    assert result.acquisition_method == "Internal OCR fallback"
+    assert [(segment.start_ms, segment.end_ms, segment.text, segment.source) for segment in result.segments] == [
+        (0, 900, "回退字幕", "ocr")
+    ]
+    assert result.timeline.status == "available"
+    assert result.timeline.source == "ocr"
+
+
+def test_acquire_transcript_eyes_ocr_marks_backend_no_timestamps(tmp_path, monkeypatch):
+    media_path = tmp_path / "input.mp4"
+    media_path.write_text("x", encoding="utf-8")
+    workdir = tmp_path / "work"
+    options = _build_options(tmp_path, backend="auto", acquisition_mode="force_ocr")
+    options.vision_backend = "eyes_api"
+    monkeypatch.setattr("app.pipeline.acquisition.create_media_path", lambda *_args: media_path)
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.EyesAdapter.extract_text",
+        lambda *_args, **_kwargs: "Eyes 字幕",
+    )
+    monkeypatch.setattr(
+        "app.pipeline.acquisition.InternalVisionEngine.extract_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not call internal OCR")),
+    )
+
+    result = acquire_transcript(options, "local", workdir)
+
+    assert result.text == "Eyes 字幕"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.source == "none"
+    assert result.timeline.reason == "backend_no_timestamps"
+
+
+# --------------------------------------------------------------------------- t43: local missing -> FileNotFoundError
+def test_create_media_path_missing_local_file_raises_file_not_found_with_actionable_message(tmp_path):
+    from app.pipeline.acquisition import create_media_path
+
+    missing = tmp_path / "no_such_dir" / "no_such_media_file.mp4"
+    options = _build_options(tmp_path)
+    with pytest.raises(FileNotFoundError) as excinfo:
+        create_media_path(str(missing), "local", tmp_path / "work", options)
+    message = str(excinfo.value)
+    assert "Local file does not exist" in message
+    assert missing.name in message
+    assert "existing local media file" in message
+    assert not (tmp_path / "work").exists()
+
+
+def test_create_media_path_existing_local_file_still_works(tmp_path):
+    from app.pipeline.acquisition import create_media_path
+
+    sample = tmp_path / "sample.mp4"
+    sample.write_bytes(b"x")
+    options = _build_options(tmp_path)
+    events: list[tuple[str, str]] = []
+    resolved = create_media_path(str(sample), "local", tmp_path / "work", options, lambda stage, message, data=None: events.append((stage, message)))
+    assert resolved == sample.resolve()
+    assert events and events[0][0] == "source_ready"
+
+
+def test_acquire_transcript_missing_local_source_raises_file_not_found_without_download(tmp_path, monkeypatch):
+    from app.adapters.ytdlp import YtDlpAdapter
+
+    missing = tmp_path / "missing_media_file.mp4"
+    options = _build_options(tmp_path)
+    options.source = str(missing)
+    monkeypatch.setattr(YtDlpAdapter, "download_media", lambda *a, **k: (_ for _ in ()).throw(AssertionError("yt-dlp must not be called for a missing local file")))
+    with pytest.raises(FileNotFoundError) as excinfo:
+        acquire_transcript(options, "local", tmp_path / "work")
+    assert "Local file does not exist" in str(excinfo.value)
+
+
+def test_acquire_transcript_missing_checkpoint_media_raises_file_not_found(tmp_path):
+    missing = tmp_path / "gone-checkpoint-media.mp4"
+    options = _build_options(tmp_path)
+    with pytest.raises(FileNotFoundError) as excinfo:
+        acquire_transcript(options, "local", tmp_path / "work", resume_media_path=missing)
+    message = str(excinfo.value)
+    assert "Checkpoint media does not exist" in message and "Restore the media file" in message

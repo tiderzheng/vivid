@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,3 +152,63 @@ def test_process_exists_probes_without_signalling_the_console_group():
     assert _process_exists(os.getpid()) is True
     assert _process_exists(99999999) is False
     assert _process_exists(0) is False
+
+
+def test_busy_error_is_vivid_subclass_with_holder_fields_and_legacy_message(tmp_path: Path) -> None:
+    from app.services.quickread_lock import QuickreadLockBusyError, process_exists
+
+    data_dir = tmp_path / "data"
+    lock_path = data_dir / ".vivid" / "quickread.lock"
+    lock_path.parent.mkdir(parents=True)
+    started = "2026-12-23T12:00:00+00:00"
+    lock_path.write_text(
+        json.dumps({"pid": os.getpid(), "source": "https://example.com/other", "started_at": started, "token": "t"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(QuickreadLockBusyError) as exc_info:
+        with QuickreadLock(data_dir, "https://example.com/mine"):
+            pass
+
+    exc = exc_info.value
+    assert isinstance(exc, VividError)
+    assert exc.lock_path == lock_path
+    assert exc.holder_pid == os.getpid()
+    assert exc.holder_source == "https://example.com/other"
+    assert exc.holder_started_at == started
+    message = str(exc)
+    assert message == quickread_lock._lock_error_message(lock_path)
+    assert "Another Vivid quickread task is already running." in message
+    assert f"Lock file: {lock_path}" in message
+    assert f"PID: {os.getpid()}" in message
+    assert "Source: https://example.com/other" in message
+    assert f"Started at: {started}" in message
+    assert "Wait for it to finish, or delete the lock file only after confirming no Vivid quickread is running." in message
+    assert exc.holder_details() == {
+        "holder_pid": os.getpid(),
+        "holder_source": "https://example.com/other",
+        "holder_started_at": started,
+    }
+    assert process_exists(os.getpid()) is True
+    assert process_exists(99999999) is False
+    assert process_exists(0) is False
+    assert process_exists(-1) is False
+
+
+def test_busy_error_handles_unreadable_payload(tmp_path: Path) -> None:
+    from app.services.quickread_lock import QuickreadLockBusyError
+
+    data_dir = tmp_path / "data"
+    lock_path = data_dir / ".vivid" / "quickread.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_text("not-json", encoding="utf-8")
+
+    with pytest.raises(QuickreadLockBusyError) as exc_info:
+        with QuickreadLock(data_dir, "src"):
+            pass
+    exc = exc_info.value
+    assert exc.holder_pid is None
+    assert exc.holder_source is None
+    assert exc.holder_started_at is None
+    assert exc.lock_path == lock_path
+    assert isinstance(exc, VividError)

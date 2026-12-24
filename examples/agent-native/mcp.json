@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "vivid": {
+      "command": "C:\\path\\to\\Vivid\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "app.mcp_server",
+        "--transport",
+        "stdio",
+        "--db",
+        "C:\\path\\to\\Vivid\\data\\agent\\agent.db",
+        "--data-dir",
+        "C:\\path\\to\\Vivid\\data"
+      ],
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\Vivid",
+        "VIVID_DATA_DIR": "C:\\path\\to\\Vivid\\data",
+        "VIVID_AGENT_MAX_WORKERS": "1",
+        "VIVID_AGENT_STALE_SECONDS": "30"
+      }
+    }
+  }
+}

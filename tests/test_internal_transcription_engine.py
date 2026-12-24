@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import wave
+
 from app.subsystems.transcription.engine import InternalTranscriptionEngine
 from app.subsystems.transcription.models import TranscriptionRequestConfig
 
@@ -207,3 +209,225 @@ def test_internal_engine_routes_whisper_model(tmp_path, monkeypatch):
 
     assert result.transcript == "whisper text"
     assert calls == [(audio_path, "large-v3-turbo", result.runtime_device, "en", "transcribe")]
+
+
+def _write_wav(path, duration_ms: int, rate: int = 1000):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = int(rate * duration_ms / 1000)
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(b"\x00\x00" * frames)
+
+
+def test_internal_engine_maps_whisper_segments_to_millisecond_timeline(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    engine = InternalTranscriptionEngine()
+    monkeypatch.setattr(
+        engine.whisper,
+        "transcribe",
+        lambda *_args, **_kwargs: {
+            "text": " first second",
+            "segments": [
+                {"id": 0, "start": 0.0, "end": 1.234, "text": " first"},
+                {"id": 1, "start": 1.5, "end": 2.501, "text": " second"},
+            ],
+            "language": "en",
+            "duration": 2.6,
+        },
+    )
+
+    result = engine.transcribe(
+        audio_path,
+        tmp_path / "work",
+        30,
+        TranscriptionRequestConfig(
+            model="large-v3-turbo",
+            language="en",
+            task="transcribe",
+            extract_audio=False,
+        ),
+    )
+
+    assert result.transcript == "first second"
+    assert [
+        (segment.index, segment.start_ms, segment.end_ms, segment.text, segment.source)
+        for segment in result.segments
+    ] == [
+        (0, 0, 1234, " first", "whisper"),
+        (1, 1500, 2501, " second", "whisper"),
+    ]
+    assert result.timeline.status == "available"
+    assert result.timeline.source == "whisper"
+    assert result.timeline.unit == "milliseconds"
+    assert result.timeline.segment_count == 2
+    assert result.timeline.covered_ms == 2501
+    assert result.timeline.media_duration_ms == 2600
+    assert result.timeline.reason is None
+    assert result.timeline.legacy is False
+    assert "".join(segment.text for segment in result.segments).split() == result.transcript.split()
+
+
+def test_internal_engine_skips_empty_whisper_segments_and_keeps_index_continuous(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    engine = InternalTranscriptionEngine()
+    monkeypatch.setattr(
+        engine.whisper,
+        "transcribe",
+        lambda *_args, **_kwargs: {
+            "text": " 甲    乙",
+            "segments": [
+                {"id": 0, "start": 0.0, "end": 0.5, "text": " 甲"},
+                {"id": 1, "start": 0.5, "end": 0.6, "text": "   "},
+                {"id": 2, "start": 0.7, "end": 1.0, "text": " 乙"},
+            ],
+            "language": "zh",
+        },
+    )
+
+    result = engine.transcribe(
+        audio_path,
+        tmp_path / "work",
+        30,
+        TranscriptionRequestConfig(
+            model="large-v3-turbo",
+            language="zh",
+            task="transcribe",
+            extract_audio=False,
+        ),
+    )
+
+    assert result.transcript == "甲乙"
+    assert [segment.index for segment in result.segments] == [0, 1]
+    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(0, 500), (700, 1000)]
+    assert result.timeline.status == "available"
+    assert result.timeline.segment_count == 2
+
+
+def test_internal_engine_whisper_without_segments_marks_timeline_unavailable(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    engine = InternalTranscriptionEngine()
+    monkeypatch.setattr(
+        engine.whisper,
+        "transcribe",
+        lambda *_args, **_kwargs: {"text": "只有文本", "segments": [], "language": "zh"},
+    )
+
+    result = engine.transcribe(
+        audio_path,
+        tmp_path / "work",
+        30,
+        TranscriptionRequestConfig(
+            model="large-v3-turbo",
+            language="zh",
+            task="transcribe",
+            extract_audio=False,
+        ),
+    )
+
+    assert result.transcript == "只有文本"
+    assert result.segments == []
+    assert result.timeline.status == "unavailable"
+    assert result.timeline.source == "none"
+    assert result.timeline.reason == "no_segments"
+    assert result.timeline.segment_count == 0
+    assert result.timeline.covered_ms is None
+    assert result.timeline.media_duration_ms is None
+
+
+def test_internal_engine_paraformer_chunks_expose_chunk_level_offsets(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    chunk_a = tmp_path / "work" / "media" / "audio_chunks" / "audio" / "chunk_00000.wav"
+    chunk_b = tmp_path / "work" / "media" / "audio_chunks" / "audio" / "chunk_00001.wav"
+    engine = InternalTranscriptionEngine()
+    monkeypatch.setattr(engine, "_prepare_paraformer_audio_chunks", lambda path, workdir: [chunk_a, chunk_b])
+    monkeypatch.setattr(
+        engine.paraformer,
+        "transcribe",
+        lambda path, device, language=None, task="transcribe": {
+            "text": path.stem,
+            "segments": [],
+            "language": "zh",
+        },
+    )
+
+    result = engine.transcribe(
+        audio_path,
+        tmp_path / "work",
+        30,
+        TranscriptionRequestConfig(
+            model="paraformer-zh",
+            language="zh",
+            task="transcribe",
+            extract_audio=False,
+        ),
+    )
+
+    assert result.transcript == "chunk_00000 chunk_00001"
+    assert [
+        (segment.index, segment.start_ms, segment.end_ms, segment.chunk_index, segment.text, segment.source)
+        for segment in result.segments
+    ] == [
+        (0, 0, 120000, 0, "chunk_00000", "paraformer"),
+        (1, 120000, 240000, 1, "chunk_00001", "paraformer"),
+    ]
+    assert result.timeline.status == "available"
+    assert result.timeline.source == "paraformer"
+    assert result.timeline.segment_count == 2
+    assert result.timeline.covered_ms == 240000
+    assert result.timeline.media_duration_ms is None
+
+
+def test_internal_engine_paraformer_uses_measured_chunk_duration_and_token_timestamps(tmp_path, monkeypatch):
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"wav")
+    chunk_a = tmp_path / "work" / "media" / "audio_chunks" / "audio" / "chunk_00000.wav"
+    chunk_b = tmp_path / "work" / "media" / "audio_chunks" / "audio" / "chunk_00001.wav"
+    _write_wav(chunk_a, 1000)
+    _write_wav(chunk_b, 500)
+    engine = InternalTranscriptionEngine()
+    monkeypatch.setattr(engine, "_prepare_paraformer_audio_chunks", lambda path, workdir: [chunk_a, chunk_b])
+
+    def fake_transcribe(path, device, language=None, task="transcribe"):
+        if path == chunk_a:
+            return {"text": "第一块", "segments": [], "language": "zh"}
+        return {
+            "text": "第二块",
+            "segments": [
+                {
+                    "text": "第二块",
+                    "start": 100,
+                    "end": 400,
+                    "time_unit": "milliseconds",
+                }
+            ],
+            "language": "zh",
+        }
+
+    monkeypatch.setattr(engine.paraformer, "transcribe", fake_transcribe)
+
+    result = engine.transcribe(
+        audio_path,
+        tmp_path / "work",
+        30,
+        TranscriptionRequestConfig(
+            model="paraformer-zh",
+            language="zh",
+            task="transcribe",
+            extract_audio=False,
+        ),
+    )
+
+    assert result.transcript == "第一块第二块"
+    assert [(segment.start_ms, segment.end_ms, segment.chunk_index, segment.text) for segment in result.segments] == [
+        (0, 1000, 0, "第一块"),
+        (120100, 120400, 1, "第二块"),
+    ]
+    assert result.timeline.status == "available"
+    assert result.timeline.source == "paraformer"
+    assert result.timeline.media_duration_ms == 1500

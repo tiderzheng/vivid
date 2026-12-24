@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -10,14 +11,53 @@ from ..adapters.eyes import EyesAdapter
 from ..adapters.ytdlp import YtDlpAdapter
 from ..exceptions import VividError
 from ..models.runtime import RuntimeOptions
-from ..models.transcript import TranscriptResult
+from ..models.transcript import (
+    TranscriptResult,
+    TranscriptSegment,
+    TranscriptTimeline,
+    reconcile_timeline,
+    segments_from_ocr_entries,
+    unavailable_timeline,
+)
 from ..subsystems import InternalTranscriptionEngine, build_transcription_request_config, detect_hard_subtitles
 from ..subsystems.vision import InternalVisionEngine, build_vision_request_config
+from ..subsystems.vision.engine import is_placeholder_only_text
+from ..services.run_state import transcript_to_payload
 from ..services.media_store import copy_into_dir, is_video_file
 from ..utils.logging_utils import log_exception
 
 QuickreadEventCallback = Callable[[str, str, dict[str, Any] | None], None]
 CheckpointCallback = Callable[[dict[str, Any]], None]
+
+
+@dataclass(slots=True)
+class _ExtractedText:
+    """OCR result text plus the best-effort timeline derived from its entries."""
+
+    text: str
+    segments: list[TranscriptSegment] = field(default_factory=list)
+    timeline: TranscriptTimeline = field(default_factory=TranscriptTimeline)
+    # Which OCR backend actually produced the text: "internal" or "eyes".
+    backend: str = "internal"
+
+
+def _ocr_fallback_method(backend: str) -> str:
+    """Acquisition label that reflects the OCR backend that actually ran (F-D-05)."""
+    return "Eyes OCR fallback" if str(backend or "").lower() == "eyes" else "Internal OCR fallback"
+
+
+def _require_transcript_text(text: str, *, context: str) -> str:
+    """Return cleaned transcript text; raise an explicit empty-transcript error otherwise.
+
+    Blank-frame OCR answers such as literal ``""`` are dropped line by line so a
+    transcript can never be just a quote placeholder (F-D-01).  An empty result
+    stops the pipeline before any summary/calibration LLM call.
+    """
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    meaningful = [line.strip() for line in normalized.split("\n") if line.strip() and not is_placeholder_only_text(line.strip())]
+    if not meaningful:
+        raise VividError(f"{context} returned no readable subtitle text: the transcript is empty.")
+    return "\n".join(meaningful)
 
 
 def create_media_path(
@@ -30,7 +70,11 @@ def create_media_path(
     if platform == "local":
         path = Path(source).expanduser().resolve()
         if not path.exists():
-            raise VividError(f"Local file does not exist: {path}")
+            # FileNotFoundError is mapped to the non-retryable ``source_not_found`` job error
+            # (never sent to yt-dlp; no pointless retry).
+            raise FileNotFoundError(
+                f"Local file does not exist: {path}. Check the path or pass an existing local media file."
+            )
         _emit_event(event_callback, "source_ready", "使用本地媒体文件", {"path": str(path)})
         return path
     if platform == "bilibili":
@@ -76,6 +120,7 @@ def acquire_transcript(
                 result = TranscriptResult(
                     text=subtitle_text,
                     acquisition_method="Bilibili official subtitle",
+                    timeline=unavailable_timeline("backend_no_timestamps"),
                 )
                 _emit_checkpoint(
                     checkpoint_callback,
@@ -98,7 +143,9 @@ def acquire_transcript(
     if resume_media_path is not None:
         media_path = resume_media_path.expanduser()
         if not media_path.exists():
-            raise VividError(f"checkpoint media does not exist: {media_path}")
+            raise FileNotFoundError(
+                f"Checkpoint media does not exist: {media_path}. Restore the media file or restart the job without resuming from this checkpoint."
+            )
         _emit_event(event_callback, "media_ready", "已加载断点媒体", {"path": str(media_path)})
     else:
         media_path = create_media_path(options.source, platform, workdir, options, event_callback)
@@ -126,10 +173,13 @@ def acquire_transcript(
         try:
             mode_label = "smart" if options.acquisition_mode == "smart" else "prefer_ocr"
             _emit_event(event_callback, "ocr", f"按 {mode_label} 模式优先执行 OCR")
+            extracted = _coerce_extracted_text(_extract_video_text(options, media_path, workdir, event_callback))
             result = TranscriptResult(
-                text=_extract_video_text(options, media_path, workdir, event_callback),
+                text=_require_transcript_text(extracted.text, context="OCR"),
                 acquisition_method="Smart OCR" if options.acquisition_mode == "smart" else "Preferred OCR",
                 media_path=media_path,
+                segments=extracted.segments,
+                timeline=extracted.timeline,
             )
             _emit_checkpoint(
                 checkpoint_callback,
@@ -151,17 +201,36 @@ def acquire_transcript(
             {"model": transcription_config.model},
         )
         internal_result = _transcribe_internal(options, media_path, workdir, transcription_config)
+        adjustments = getattr(internal_result, "timeline_adjustments", None)
+        if isinstance(adjustments, dict) and any(
+            int(adjustments.get(key) or 0) > 0
+            for key in ("clamped_segments", "duplicate_tail_segments_removed", "hallucination_segments_dropped", "segments_outside_media_dropped")
+        ):
+            _emit_event(
+                event_callback,
+                "timeline_adjusted",
+                "已按媒体时长与重复检测校正 Whisper 时间轴",
+                dict(adjustments),
+            )
         _emit_event(
             event_callback,
             "transcription_completed",
             "内部 Whisper 转录完成",
             {"model": transcription_config.model},
         )
+        internal_segments = list(getattr(internal_result, "segments", None) or [])
+        internal_timeline = reconcile_timeline(
+            internal_segments,
+            getattr(internal_result, "timeline", None),
+            unavailable_reason="no_segments",
+        )
         result = TranscriptResult(
-            text=internal_result.transcript,
+            text=_require_transcript_text(internal_result.transcript, context="Internal transcription"),
             acquisition_method=f"Internal Whisper {transcription_config.model}",
             media_path=media_path,
             audio_path=copy_into_dir(internal_result.audio_path, workdir / "media" / "audio"),
+            segments=internal_segments,
+            timeline=internal_timeline,
         )
         _emit_checkpoint(
             checkpoint_callback,
@@ -176,11 +245,13 @@ def acquire_transcript(
         if options.transcription_backend == "internal":
             if is_video_file(media_path):
                 _emit_event(event_callback, "ocr_fallback", "内部转录失败，改走内部 OCR")
-                transcript = _extract_video_text(options, media_path, workdir, event_callback)
+                extracted = _coerce_extracted_text(_extract_video_text(options, media_path, workdir, event_callback))
                 result = TranscriptResult(
-                    text=transcript,
-                    acquisition_method="Internal OCR fallback",
+                    text=_require_transcript_text(extracted.text, context="OCR"),
+                    acquisition_method=_ocr_fallback_method(extracted.backend),
                     media_path=media_path,
+                    segments=extracted.segments,
+                    timeline=extracted.timeline,
                 )
                 _emit_checkpoint(
                     checkpoint_callback,
@@ -191,7 +262,7 @@ def acquire_transcript(
                 )
                 return result
             raise VividError(
-                f"Internal transcription failed and OCR fallback is unavailable for non-video media: {media_path}"
+                f"Internal transcription failed and OCR fallback is unavailable for non-video media: {media_path} ({exc})"
             ) from exc
         if options.transcription_backend in {"auto", "ears4_api"}:
             try:
@@ -204,10 +275,11 @@ def acquire_transcript(
                 _emit_event(event_callback, "transcription_completed", "Ears4 转录完成")
                 audio_path = copy_into_dir(ears4_result.audio_path, workdir / "media" / "audio")
                 result = TranscriptResult(
-                    text=ears4_result.transcript,
+                    text=_require_transcript_text(ears4_result.transcript, context="Ears4 transcription"),
                     acquisition_method=f"Ears4 Whisper {transcription_config.model}",
                     media_path=media_path,
                     audio_path=audio_path,
+                    timeline=unavailable_timeline("backend_no_timestamps"),
                 )
                 _emit_checkpoint(
                     checkpoint_callback,
@@ -227,11 +299,13 @@ def acquire_transcript(
                 log_exception("ears4_transcription_failed", fallback_exc, source=options.source)
         if is_video_file(media_path):
             _emit_event(event_callback, "ocr_fallback", "转录失败，改走 OCR 兜底")
-            transcript = _extract_video_text(options, media_path, workdir, event_callback)
+            extracted = _coerce_extracted_text(_extract_video_text(options, media_path, workdir, event_callback))
             result = TranscriptResult(
-                text=transcript,
-                acquisition_method="Eyes OCR fallback",
+                text=_require_transcript_text(extracted.text, context="OCR"),
+                acquisition_method=_ocr_fallback_method(extracted.backend),
                 media_path=media_path,
+                segments=extracted.segments,
+                timeline=extracted.timeline,
             )
             _emit_checkpoint(
                 checkpoint_callback,
@@ -242,7 +316,7 @@ def acquire_transcript(
             )
             return result
         raise VividError(
-            f"Transcription failed and OCR fallback is unavailable for non-video media: {media_path}"
+            f"Transcription failed and OCR fallback is unavailable for non-video media: {media_path} ({exc})"
         ) from exc
 
 
@@ -254,10 +328,13 @@ def _acquire_by_force_ocr(
 ) -> TranscriptResult:
     if not is_video_file(media_path):
         raise VividError(f"force_ocr mode requires a video input: {media_path}")
+    extracted = _coerce_extracted_text(_extract_video_text(options, media_path, workdir, event_callback))
     return TranscriptResult(
-        text=_extract_video_text(options, media_path, workdir, event_callback),
+        text=_require_transcript_text(extracted.text, context="OCR"),
         acquisition_method="Forced OCR",
         media_path=media_path,
+        segments=extracted.segments,
+        timeline=extracted.timeline,
     )
 
 
@@ -285,29 +362,61 @@ def _extract_video_text(
     media_path: Path,
     workdir: Path,
     event_callback: QuickreadEventCallback | None = None,
-) -> str:
+) -> _ExtractedText:
     vision_config = build_vision_request_config(options)
     if options.vision_backend != "eyes_api":
         try:
             _emit_event(event_callback, "ocr", "开始内部 OCR", {"backend": "internal"})
-            return InternalVisionEngine().extract_text(
+            result = InternalVisionEngine().extract_text(
                 media_path,
                 workdir,
                 options.ocr_timeout,
                 vision_config,
-            ).transcript
+            )
+            return _extracted_from_internal_vision(result)
         except Exception as exc:
             _emit_event(event_callback, "ocr_failed", "内部 OCR 失败", {"error": str(exc)})
             log_exception("internal_ocr_failed", exc, source=options.source, backend="internal")
             if options.vision_backend == "internal":
                 raise
     _emit_event(event_callback, "ocr", "开始 Eyes API OCR", {"backend": "eyes_api"})
-    return EyesAdapter(options.eyes_api).extract_text(
+    text = EyesAdapter(options.eyes_api).extract_text(
         media_path,
         workdir,
         options.ocr_timeout,
         vision_config,
     )
+    return _ExtractedText(
+        text=_require_transcript_text(str(text or ""), context="Eyes OCR"),
+        segments=[],
+        timeline=unavailable_timeline("backend_no_timestamps"),
+        backend="eyes",
+    )
+
+
+def _extracted_from_internal_vision(result: Any) -> _ExtractedText:
+    text = _require_transcript_text(str(getattr(result, "transcript", "") or ""), context="Internal OCR")
+    entries = getattr(result, "entries", None)
+    segments, timeline = segments_from_ocr_entries(entries if isinstance(entries, (list, tuple)) else None)
+    return _ExtractedText(text=text, segments=segments, timeline=timeline, backend="internal")
+
+
+def _coerce_extracted_text(value: Any) -> _ExtractedText:
+    if isinstance(value, _ExtractedText):
+        return value
+    if isinstance(value, str):
+        # A plain string carries no timing information at all.
+        return _ExtractedText(
+            text=value,
+            segments=[],
+            timeline=unavailable_timeline("backend_no_timestamps"),
+            backend="internal",
+        )
+    text = str(getattr(value, "text", value) or "")
+    segments = list(getattr(value, "segments", None) or [])
+    timeline = reconcile_timeline(segments, getattr(value, "timeline", None), unavailable_reason="no_segments")
+    backend = str(getattr(value, "backend", "") or "internal")
+    return _ExtractedText(text=text, segments=segments, timeline=timeline, backend=backend)
 
 
 def _emit_event(
@@ -382,9 +491,4 @@ def _emit_checkpoint(callback: CheckpointCallback | None, payload: dict[str, Any
 
 
 def _transcript_payload(transcript: TranscriptResult) -> dict[str, Any]:
-    return {
-        "text": transcript.text,
-        "acquisition_method": transcript.acquisition_method,
-        "media_path": str(transcript.media_path) if transcript.media_path else None,
-        "audio_path": str(transcript.audio_path) if transcript.audio_path else None,
-    }
+    return transcript_to_payload(transcript)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
 from typing import Any, Callable
 
+from ..exceptions import VividError
 from ..models.artifact import ArtifactBundle
 from ..models.calibration import CalibrationResult
 from ..models.runtime import RuntimeOptions
@@ -30,6 +31,8 @@ from ..services.run_state import (
     transcript_to_payload,
     update_run_state,
 )
+from ..subsystems.vision.engine import is_placeholder_only_text
+from ..utils.source_policy import normalize_source
 from .acquisition import acquire_transcript
 from .calibration import calibrate_transcript
 from .detector import detect_platform
@@ -51,16 +54,14 @@ class OrchestratorResult:
     calibration: CalibrationResult | None = None
 
     def to_dict(self) -> dict:
+        transcript_segments_json = getattr(self.artifacts, "transcript_segments_json", None)
         return {
             "source": {
                 "raw_source": self.source.raw_source,
                 "platform": self.source.platform,
                 "title": self.source.title,
             },
-            "transcript": {
-                "acquisition_method": self.transcript.acquisition_method,
-                "text": self.transcript.text,
-            },
+            "transcript": transcript_to_payload(self.transcript),
             "summary": {
                 **self.summary.to_payload(),
                 "provider": self.summary.provider,
@@ -69,6 +70,7 @@ class OrchestratorResult:
             "artifacts": {
                 "workdir": str(self.artifacts.workdir),
                 "artifacts_dir": str(self.artifacts.artifacts_dir),
+                "transcript_segments_json": str(transcript_segments_json) if transcript_segments_json else None,
                 "vector_source_dir": str(self.artifacts.vector_source_dir) if self.artifacts.vector_source_dir else None,
                 "vector_document_json": str(self.artifacts.vector_document_json) if self.artifacts.vector_document_json else None,
                 "vector_chunks_jsonl": str(self.artifacts.vector_chunks_jsonl) if self.artifacts.vector_chunks_jsonl else None,
@@ -90,6 +92,12 @@ def run_quickread(
     options: RuntimeOptions,
     event_callback: QuickreadEventCallback | None = None,
 ) -> OrchestratorResult:
+    # One canonical source string for the lock key, staging workdir, platform
+    # detection, downloads and stored results (F-D-04: tracking parameters and
+    # trailing punctuation must not create a second identity for the same video).
+    normalized_source = normalize_source(options.source)
+    if normalized_source and normalized_source != options.source:
+        options = replace(options, source=normalized_source)
     with QuickreadLock(options.data_dir, options.source):
         return _run_quickread_unlocked(options, event_callback=event_callback)
 
@@ -180,6 +188,21 @@ def _run_quickread_unlocked(
                 "acquire_completed",
                 "已从断点恢复文本内容",
                 {"acquisition_method": transcript.acquisition_method},
+            )
+        # Honest empty-transcript gate (F-D-01/F-D-02): never call the summary or
+        # calibration LLM on empty text or on placeholder-only OCR output such as
+        # literal `""`.  The job fails with an explicit error instead of
+        # pretending to succeed with fabricated content.
+        if not _has_meaningful_transcript(transcript.text if transcript is not None else ""):
+            _emit_event(
+                recording_callback,
+                "transcript_empty",
+                "未识别到有效文本，停止生成摘要与校准",
+                {"acquisition_method": transcript.acquisition_method if transcript is not None else None},
+            )
+            raise VividError(
+                "Transcript is empty: no readable text was recognised from the media; "
+                "summary and calibration were not requested."
             )
         if transcript is not None and resume_stage not in {"summarize", "calibrate", "render", "artifacts"}:
             _emit_event(
@@ -306,6 +329,9 @@ def _run_quickread_unlocked(
             last_completed_stage="artifacts",
             checkpoint_file=str(checkpoint_path(workdir)),
             transcript=transcript_to_payload(transcript),
+            transcript_segments_json=str(artifacts.transcript_segments_json)
+            if artifacts.transcript_segments_json
+            else None,
             summary=summary_to_payload(summary),
             calibration=calibration_to_payload(calibration) if calibration else None,
             rendered=rendered,
@@ -346,6 +372,15 @@ def _build_recording_callback(
             callback(stage, message, data or None)
 
     return wrapper
+
+
+def _has_meaningful_transcript(text: str) -> bool:
+    """True when at least one transcript line carries real text (not just quotes/space)."""
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if stripped and not is_placeholder_only_text(stripped):
+            return True
+    return False
 
 
 def _invoke_with_optional_callback(func, *args):

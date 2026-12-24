@@ -1,6 +1,21 @@
 {
   "items": [
     {
+      "id": "cnki-deepseek",
+      "name": "CNKI deepseek OCR (thinking off)",
+      "api_base": "https://coder.cnki.net/KCoder-Claude",
+      "api_path": "/v1/messages",
+      "model": "deepseek",
+      "timeout": 90,
+      "group": "dsh",
+      "note": "DSH cnki coding provider deepseek via Anthropic Messages; OCR frames sent as base64 image blocks with thinking explicitly disabled",
+      "prompt": "只返回画面中的可读字幕文本。若没有字幕，返回空字符串。不要解释，不要描述画面。",
+      "system_prompt": "",
+      "api_key_env": "CNKI_API_KEY",
+      "protocol": "anthropic_messages",
+      "reasoning": "off"
+    },
+    {
       "id": "local-qwen-vl",
       "name": "Local Qwen VL",
       "api_base": "http://localhost:1234",
@@ -27,5 +42,5 @@
       "api_key_env": "SILICONFLOW_API_KEY"
     }
   ],
-  "selected_id": "siliconflow-paddleocr-vl"
+  "selected_id": "cnki-deepseek"
 }

@@ -1,0 +1,87 @@
+{
+  "schema": "vivid-model-config/2",
+  "revision": 1,
+  "defaults": {},
+  "selected": {
+    "summary": {
+      "model": "cnki/deepseek",
+      "reasoning": "high",
+      "fallbacks": [
+        { "model": "siliconflow/deepseek-ai/DeepSeek-V4-Flash", "reasoning": "off" }
+      ]
+    },
+    "calibration": null,
+    "vision": { "model": "cnki/deepseek", "reasoning": "off" }
+  },
+  "providers": [
+    {
+      "id": "cnki",
+      "name": "CNKI",
+      "api": "anthropic_messages",
+      "base_url": "https://coder.cnki.net/KCoder-Claude",
+      "api_key_env": "CNKI_API_KEY",
+      "credential_sources": ["env", "dsh_credentials"],
+      "dsh_ref": "CNKI_API_KEY",
+      "models": [
+        {
+          "id": "deepseek",
+          "name": "deepseek",
+          "context_window": 800000,
+          "max_output_tokens": 8192,
+          "input_modalities": ["text", "image"],
+          "reasoning": {
+            "default": "off",
+            "levels": {
+              "off": { "wire": { "thinking": { "type": "disabled" } } },
+              "high": {
+                "wire": { "thinking": { "type": "enabled", "budget_tokens": 16384 } },
+                "budget_tokens": 16384
+              },
+              "max": {
+                "wire": { "thinking": { "type": "enabled", "budget_tokens": 16384 } },
+                "budget_tokens": 16384
+              }
+            }
+          },
+          "compat": { "anthropic_version": "2023-06-01", "stream": true }
+        },
+        { "id": "KCoder", "name": "KCoder" },
+        { "id": "glm", "name": "glm" }
+      ]
+    },
+    {
+      "id": "siliconflow",
+      "name": "SiliconFlow",
+      "api": "openai_chat",
+      "base_url": "https://api.siliconflow.cn/v1/chat/completions",
+      "api_key_env": "SILICONFLOW_API_KEY",
+      "compat": { "max_tokens_field": "max_tokens", "supports_reasoning_effort": true },
+      "models": [
+        {
+          "id": "deepseek-ai/DeepSeek-V4-Flash",
+          "name": "DeepSeek V4 Flash",
+          "context_window": 131072,
+          "max_output_tokens": 8192,
+          "input_modalities": ["text"],
+          "reasoning": {
+            "default": "off",
+            "levels": {
+              "low": { "wire": { "reasoning_effort": "low" } },
+              "high": { "wire": { "reasoning_effort": "high" } }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "local-ocr",
+      "api": "openai_chat",
+      "base_url": "http://localhost:1234",
+      "api_path": "/v1/chat/completions",
+      "api_key_env": "OCR_API_KEY",
+      "models": [
+        { "id": "qwen/qwen3-vl-8b", "name": "Local Qwen VL" }
+      ]
+    }
+  ]
+}

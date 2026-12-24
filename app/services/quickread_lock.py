@@ -15,6 +15,38 @@ from ..exceptions import VividError
 DEFAULT_LOCK_STALE_SECONDS = 12 * 60 * 60
 
 
+class QuickreadLockBusyError(VividError):
+    """Raised when the shared quickread lock is held by another live task.
+
+    Carries structured holder information so agent-facing entry points can map
+    the conflict to a stable machine-readable error (`data_dir_busy`) without
+    parsing the human-readable message. The message text is identical to the
+    legacy generic VividError raised before this subclass existed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        lock_path: Path,
+        holder_pid: int | None = None,
+        holder_source: str | None = None,
+        holder_started_at: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.lock_path = lock_path
+        self.holder_pid = holder_pid
+        self.holder_source = holder_source
+        self.holder_started_at = holder_started_at
+
+    def holder_details(self) -> dict[str, Any]:
+        return {
+            "holder_pid": self.holder_pid,
+            "holder_source": self.holder_source,
+            "holder_started_at": self.holder_started_at,
+        }
+
+
 @dataclass(slots=True)
 class QuickreadLock:
     data_dir: Path
@@ -45,7 +77,14 @@ class QuickreadLock:
             except FileExistsError as exc:
                 if _remove_stale_lock(lock_path, self.stale_seconds):
                     continue
-                raise VividError(_lock_error_message(lock_path)) from exc
+                detail = _read_lock_payload(lock_path)
+                raise QuickreadLockBusyError(
+                    _lock_error_message(lock_path, detail),
+                    lock_path=lock_path,
+                    holder_pid=_int_or_none(detail.get("pid")),
+                    holder_source=_text_or_none(detail.get("source")),
+                    holder_started_at=_text_or_none(detail.get("started_at")),
+                ) from exc
 
     def __exit__(
         self,
@@ -69,8 +108,9 @@ def quickread_lock_path(data_dir: Path) -> Path:
     return data_dir.expanduser().resolve() / ".vivid" / "quickread.lock"
 
 
-def _lock_error_message(lock_path: Path) -> str:
-    detail = _read_lock_payload(lock_path)
+def _lock_error_message(lock_path: Path, detail: dict[str, Any] | None = None) -> str:
+    if detail is None:
+        detail = _read_lock_payload(lock_path)
     pieces = [
         "Another Vivid quickread task is already running.",
         f"Lock file: {lock_path}",
@@ -148,6 +188,17 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
+def process_exists(pid: int) -> bool:
+    """Public cross-platform PID liveness probe (never signals the process)."""
+    if pid is None:
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    return _process_exists(pid)
+
+
 def _windows_process_exists(pid: int) -> bool:
     """Check liveness without os.kill: on Windows signal 0 means CTRL_C_EVENT."""
     import ctypes
@@ -175,6 +226,13 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _text_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _datetime_or_none(value: Any) -> datetime | None:

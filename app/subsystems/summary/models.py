@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+
+from ...exceptions import VividError
 
 
 DEFAULT_SUMMARY_SYSTEM_PROMPT = (
@@ -51,6 +54,34 @@ class SummaryProviderItem:
     model: str
     api_key_env: str
     enabled: bool = True
+    # Explicit wire protocol: "openai_chat" (legacy default) or "anthropic_messages".
+    protocol: str = "openai_chat"
+    # Reasoning level for Anthropic Messages providers: "off" (default) or "high".
+    # OpenAI-compatible providers ignore this field unless set by a future adapter.
+    reasoning: str | None = None
+
+
+class SummaryModelResolutionError(VividError):
+    """Explicit catalog/model-reference resolution failure (contract §5.2 priorities 1–2).
+
+    Never silently falls back to legacy providers: callers get a stable ``code`` and the
+    underlying catalog candidate errors in ``details`` so missing capability, unsupported
+    reasoning levels and exhausted context budgets stay actionable.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "model_resolution_failed",
+        details: dict[str, Any] | None = None,
+        errors: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = str(code or "model_resolution_failed")
+        self.retryable = False
+        self.details: dict[str, Any] = dict(details or {})
+        self.errors: list[dict[str, Any]] = list(errors or [])
 
 
 @dataclass(slots=True)
@@ -60,3 +91,14 @@ class SummaryProviderConfig:
     base_url: str
     model: str
     api_key: str
+    protocol: str = "openai_chat"
+    reasoning: str | None = None
+    api_key_env: str | None = None
+    # Catalog-resolved models carry their W1 ``ResolvedCandidate`` (the contract's
+    # ``ResolvedModel`` duck type accepted by ChatGateway) and its ``BudgetPlan``.
+    # Legacy (store/env/override) providers leave these as None/False and keep the
+    # legacy request path byte-for-byte compatible.
+    model_ref: str | None = None
+    declared: bool = False
+    resolved: Any = None
+    budget: Any = None

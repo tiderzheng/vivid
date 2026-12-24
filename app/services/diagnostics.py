@@ -11,6 +11,16 @@ FAILURE_LIKE_STAGES = {
     "transcription_failed",
     "transcription_fallback",
     "summary_provider_failed",
+    "summary_fallback_used",
+    "summary_degraded",
+    "summary_input_truncated",
+    "summary_notes_compacted",
+    "llm_request_text_failed",
+    "calibration_failed",
+    "calibration_fallback_used",
+    "calibration_degraded",
+    "calibration_partial",
+    "calibration_truncated",
     "failed",
 }
 

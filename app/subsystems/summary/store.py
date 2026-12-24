@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ...adapters.anthropic import try_normalize_protocol
 from .models import SummaryPromptItem, SummaryProviderItem
 
 
@@ -120,6 +121,14 @@ def load_summary_provider_store(path: Path | None) -> SummaryProviderStore:
         enabled = item.get("enabled", True)
         if not isinstance(enabled, bool):
             enabled = str(enabled).strip().lower() in {"1", "true", "yes", "on"}
+        raw_protocol = item.get("protocol")
+        if raw_protocol is None:
+            raw_protocol = item.get("api")
+        protocol = try_normalize_protocol(raw_protocol if isinstance(raw_protocol, str) else None)
+        raw_reasoning = item.get("reasoning")
+        if raw_reasoning is None:
+            raw_reasoning = item.get("reasoning_effort")
+        reasoning = _text_or_none(raw_reasoning)
         store.providers.append(
             SummaryProviderItem(
                 id=provider_id,
@@ -128,6 +137,8 @@ def load_summary_provider_store(path: Path | None) -> SummaryProviderStore:
                 model=model,
                 api_key_env=api_key_env,
                 enabled=enabled,
+                protocol=protocol,
+                reasoning=reasoning,
             )
         )
     return store

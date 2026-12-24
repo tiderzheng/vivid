@@ -1,0 +1,178 @@
+/* Vivid UI · Design Tokens (v0.1 draft for review)
+ * 同步文件：design-tokens.json（键名一一对应）。
+ * 默认暗色（Vivid 以阅读长文本和夜间批处理为主场景）；[data-theme="light"] 覆盖为浅色。
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* ---------- color · surfaces ---------- */
+  --color-bg-canvas: #0b0e11;
+  --color-bg-surface: #12161b;
+  --color-bg-raised: #181d24;
+  --color-bg-sunken: #0e1216;
+  --color-bg-overlay: rgba(5, 8, 11, 0.72);
+  --color-bg-hover: rgba(255, 255, 255, 0.045);
+  --color-bg-active: rgba(94, 234, 212, 0.10);
+
+  /* ---------- color · borders ---------- */
+  --color-border-subtle: #1f262f;
+  --color-border-default: #2a333e;
+  --color-border-strong: #3b4757;
+
+  /* ---------- color · text ---------- */
+  --color-text-primary: #f1f5f9;
+  --color-text-secondary: #c3cedc;
+  --color-text-muted: #93a1b3;
+  --color-text-faint: #64748b;
+  --color-text-on-accent: #042f2e;
+
+  /* ---------- color · brand & semantic ---------- */
+  --color-accent-default: #5eead4;
+  --color-accent-hover: #99f6e4;
+  --color-accent-strong: #2dd4bf;
+  --color-accent-soft: rgba(94, 234, 212, 0.12);
+  --color-accent-ink: #0f766e;
+
+  --color-info-fg: #7dd3fc;
+  --color-info-soft: rgba(125, 211, 252, 0.12);
+  --color-success-fg: #4ade80;
+  --color-success-soft: rgba(74, 222, 128, 0.12);
+  --color-warning-fg: #fbbf24;
+  --color-warning-soft: rgba(251, 191, 36, 0.12);
+  --color-danger-fg: #f87171;
+  --color-danger-soft: rgba(248, 113, 113, 0.12);
+  --color-violet-fg: #c4b5fd;
+  --color-violet-soft: rgba(196, 181, 253, 0.12);
+  --color-neutral-fg: #a8b3c2;
+  --color-neutral-soft: rgba(148, 163, 184, 0.12);
+
+  --color-focus-ring: #5eead4;
+  --color-selection: rgba(94, 234, 212, 0.24);
+
+  /* ---------- typography ---------- */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Inter", "PingFang SC", "Microsoft YaHei UI",
+    "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Inter", "PingFang SC", "Microsoft YaHei UI",
+    "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+
+  --font-size-2xs: 11px;
+  --font-size-xs: 12px;
+  --font-size-sm: 13px;
+  --font-size-md: 14px;
+  --font-size-base: 15px;
+  --font-size-lg: 17px;
+  --font-size-xl: 20px;
+  --font-size-2xl: 24px;
+  --font-size-3xl: 30px;
+  --font-size-4xl: 36px;
+
+  --line-height-tight: 1.2;
+  --line-height-snug: 1.4;
+  --line-height-normal: 1.55;
+  --line-height-relaxed: 1.75;
+
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+
+  --letter-spacing-tight: -0.02em;
+  --letter-spacing-caps: 0.08em;
+
+  /* ---------- spacing (4px base) ---------- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* ---------- radius ---------- */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-full: 999px;
+
+  /* ---------- elevation ---------- */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.32);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.5);
+  --shadow-sheet: -24px 0 64px rgba(0, 0, 0, 0.45);
+
+  /* ---------- layout ---------- */
+  --rail-width: 224px;
+  --rail-width-compact: 68px;
+  --topbar-height: 60px;
+  --task-column-width: 360px;
+  --content-max: 1520px;
+
+  /* ---------- motion ---------- */
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-slow: 260ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* ---------- z-index ---------- */
+  --z-topbar: 20;
+  --z-backdrop: 40;
+  --z-sheet: 50;
+  --z-toast: 60;
+}
+
+/* ---------- light theme overrides ---------- */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --color-bg-canvas: #f4f6f8;
+  --color-bg-surface: #ffffff;
+  --color-bg-raised: #f8fafb;
+  --color-bg-sunken: #eef2f5;
+  --color-bg-overlay: rgba(15, 23, 42, 0.45);
+  --color-bg-hover: rgba(15, 23, 42, 0.045);
+  --color-bg-active: rgba(15, 118, 110, 0.08);
+
+  --color-border-subtle: #e8ecf1;
+  --color-border-default: #dbe1e8;
+  --color-border-strong: #c1cad5;
+
+  --color-text-primary: #101828;
+  --color-text-secondary: #344054;
+  --color-text-muted: #5b6778;
+  --color-text-faint: #8b96a6;
+  --color-text-on-accent: #ffffff;
+
+  --color-accent-default: #0f766e;
+  --color-accent-hover: #115e59;
+  --color-accent-strong: #0d9488;
+  --color-accent-soft: #e6f4f1;
+  --color-accent-ink: #0f766e;
+
+  --color-info-fg: #0369a1;
+  --color-info-soft: #e0f2fe;
+  --color-success-fg: #15803d;
+  --color-success-soft: #dcfce7;
+  --color-warning-fg: #b45309;
+  --color-warning-soft: #fef3c7;
+  --color-danger-fg: #b91c1c;
+  --color-danger-soft: #fee2e2;
+  --color-violet-fg: #6d28d9;
+  --color-violet-soft: #ede9fe;
+  --color-neutral-fg: #556172;
+  --color-neutral-soft: #eef2f6;
+
+  --color-focus-ring: #0f766e;
+  --color-selection: rgba(15, 118, 110, 0.18);
+
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 10px 28px rgba(16, 24, 40, 0.10);
+  --shadow-lg: 0 24px 64px rgba(16, 24, 40, 0.18);
+  --shadow-sheet: -24px 0 64px rgba(16, 24, 40, 0.16);
+}

@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any
 
 from ..models.calibration import CalibrationResult
 from ..models.summary import SummaryResult
-from ..models.transcript import TranscriptResult
+from ..models.transcript import (
+    TIMELINE_UNIT,
+    TranscriptResult,
+    TranscriptSegment,
+    TranscriptTimeline,
+    build_timeline,
+    parse_segments,
+    parse_timeline,
+    reconcile_timeline,
+)
 
 
 def checkpoint_path(workdir: Path) -> Path:
@@ -42,20 +52,53 @@ def update_run_state(base_workdir: Path, **changes: Any) -> dict[str, Any]:
 
 
 def transcript_to_payload(transcript: TranscriptResult) -> dict[str, Any]:
-    return {
-        "text": transcript.text,
-        "acquisition_method": transcript.acquisition_method,
-        "media_path": str(transcript.media_path) if transcript.media_path else None,
-        "audio_path": str(transcript.audio_path) if transcript.audio_path else None,
-    }
+    return transcript.to_payload()
 
 
 def transcript_from_payload(payload: dict[str, Any]) -> TranscriptResult:
+    if not isinstance(payload, dict):
+        payload = {}
+    has_timeline_fields = any(key in payload for key in ("schema_version", "segments", "timeline"))
+    if has_timeline_fields:
+        segments: list[TranscriptSegment] = parse_segments(payload.get("segments"))
+        stored_timeline = parse_timeline(payload.get("timeline"))
+        if stored_timeline is not None:
+            timeline = reconcile_timeline(segments, stored_timeline)
+        elif segments:
+            timeline = build_timeline(segments, status="available", legacy=True)
+        else:
+            timeline = TranscriptTimeline(
+                unit=TIMELINE_UNIT,
+                status="unavailable",
+                source="none",
+                segment_count=0,
+                covered_ms=None,
+                media_duration_ms=None,
+                reason="no_segments",
+                legacy=True,
+            )
+    else:
+        # Transcript payloads written before timeline support (schema v1) only
+        # carried text and paths.  Load them as a legacy unavailable timeline
+        # without inventing segment boundaries.
+        segments = []
+        timeline = TranscriptTimeline(
+            unit=TIMELINE_UNIT,
+            status="unavailable",
+            source="none",
+            segment_count=0,
+            covered_ms=None,
+            media_duration_ms=None,
+            reason="legacy_checkpoint",
+            legacy=True,
+        )
     return TranscriptResult(
         text=str(payload.get("text") or ""),
         acquisition_method=str(payload.get("acquisition_method") or "checkpoint"),
         media_path=_coerce_path(payload.get("media_path")),
         audio_path=_coerce_path(payload.get("audio_path")),
+        segments=segments,
+        timeline=timeline,
     )
 
 
@@ -64,7 +107,7 @@ def summary_to_payload(summary: SummaryResult) -> dict[str, Any]:
 
 
 def summary_from_payload(payload: dict[str, Any]) -> SummaryResult:
-    return SummaryResult(
+    kwargs: dict[str, Any] = dict(
         title=str(payload.get("title") or payload.get("one_line") or ""),
         overview=str(payload.get("overview") or payload.get("detailed") or ""),
         core_points=[str(item) for item in payload.get("core_points", payload.get("key_points", [])) or []],
@@ -73,6 +116,10 @@ def summary_from_payload(payload: dict[str, Any]) -> SummaryResult:
         playful_comment=str(payload.get("playful_comment") or ""),
         provider=str(payload.get("provider") or "checkpoint"),
     )
+    degradation = payload.get("degradation")
+    if degradation is not None and _accepts_keyword(SummaryResult, "degradation"):
+        kwargs["degradation"] = degradation
+    return SummaryResult(**kwargs)
 
 
 def calibration_to_payload(calibration: CalibrationResult) -> dict[str, Any]:
@@ -80,11 +127,15 @@ def calibration_to_payload(calibration: CalibrationResult) -> dict[str, Any]:
 
 
 def calibration_from_payload(payload: dict[str, Any]) -> CalibrationResult:
-    return CalibrationResult(
+    kwargs: dict[str, Any] = dict(
         cn_text=str(payload.get("cn_text") or ""),
         en_text=str(payload.get("en_text") or ""),
         provider=str(payload.get("provider") or "checkpoint"),
     )
+    degradation = payload.get("degradation")
+    if degradation is not None and _accepts_keyword(CalibrationResult, "degradation"):
+        kwargs["degradation"] = degradation
+    return CalibrationResult(**kwargs)
 
 
 def _payload_has_summary(summary: dict[str, Any] | None) -> bool:
@@ -165,3 +216,10 @@ def _text_or_none(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _accepts_keyword(func: Any, name: str) -> bool:
+    try:
+        return name in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False

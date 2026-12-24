@@ -4,7 +4,7 @@
 
 当前 `Vivid` 的 Bilibili 下载链路在 `2026-04-08` 的回归中移除了 `SESSDATA` 和相关登录态传递，导致 helper 只能以匿名模式访问接口。Bilibili 当前策略下，部分接口仅提供 `SESSDATA` 已不足以稳定通过鉴权，容易出现 `api error -101: 账号未登录`。
 
-参考 `D:\ai\Bili23-Downloader-2.00.1\Bili23-Downloader-2.00.1` 可见，其请求层除登录态 cookie 外，还会补充 `_uuid`、`b_lsid`、`b_nut`、`buvid3`、`buvid4`、`bili_ticket` 等 cookie/指纹字段。因此本次修复不能停留在“恢复旧版 `SESSDATA` 参数”，而应恢复一条完整、可兼容旧输入的 cookie 注入链路。
+参考同类 Bilibili 下载器的公开实现可见，其请求层除登录态 cookie 外，还会补充 `_uuid`、`b_lsid`、`b_nut`、`buvid3`、`buvid4`、`bili_ticket` 等 cookie/指纹字段。因此本次修复不能停留在“恢复旧版 `SESSDATA` 参数”，而应恢复一条完整、可兼容旧输入的 cookie 注入链路。
 
 ## 目标
 

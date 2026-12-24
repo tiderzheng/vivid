@@ -108,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
     vision_upsert.add_argument("-Prompt", "--prompt", default="")
     vision_upsert.add_argument("-SystemPrompt", "--system-prompt", default="")
     vision_upsert.add_argument("-ApiKeyEnv", "--api-key-env", default="")
+    vision_upsert.add_argument("-Protocol", "--protocol", choices=["openai_chat", "anthropic_messages"], default=None, help="Explicit wire protocol (default keeps existing behavior)")
+    vision_upsert.add_argument("-Reasoning", "--reasoning", default=None, help="Legacy reasoning level override (e.g. off / high)")
 
     vision_prompt = subparsers.add_parser("vision-upsert-prompt")
     vision_prompt.add_argument("-Id", "--id", required=True)
@@ -417,12 +419,19 @@ def build_doctor_payload(settings: Settings) -> dict[str, Any]:
             checks["douyin_browser"]["playwright"],
         ]
     )
+    try:
+        from .agent.service import models_doctor_summary
+
+        models_summary = models_doctor_summary(settings)
+    except Exception:  # noqa: BLE001 - doctor stays read-only and never fails on catalog issues
+        models_summary = None
     return {
         "action": "doctor",
         "ok": ok,
         "repo_root": str(settings.repo_root),
         "tools_root": str(settings.tools_root),
         "checks": checks,
+        "models": models_summary,
     }
 
 
@@ -578,6 +587,49 @@ def _quickread_payload(
     }
 
 
+def _control_cli_vision_catalog_bridge(settings: Settings, config_id: str) -> dict[str, Any]:
+    """Best-effort sync of the legacy vision selection into catalog selected.vision.
+
+    catalog missing -> not_configured; no matching catalog model -> unmatched;
+    match -> admin.select("vision", ref, reasoning=legacy reasoning). Never fatal.
+    """
+    try:
+        path = getattr(settings, "models_config_path", None)
+        if not path or not Path(path).exists():
+            return {"catalog_bridge": "not_configured"}
+        import os as _os
+
+        from .model_config.admin import AdminService
+
+        admin = AdminService(repo_root=settings.repo_root, catalog_path=path, environ=_os.environ)
+        loaded = admin.load()
+        if loaded.mode != "catalog" or loaded.catalog is None:
+            return {"catalog_bridge": "not_configured"}
+        store = load_vision_store(settings.vision_api_configs_path, settings.vision_prompts_path)
+        item = next((entry for entry in store.api_configs if entry.id == config_id), None)
+        if item is None:
+            return {"catalog_bridge": "unmatched"}
+        target = str(item.api_base or "").strip().rstrip("/")
+        match = None
+        for provider in loaded.catalog.providers:
+            if not provider.enabled or str(provider.base_url or "").strip().rstrip("/") != target:
+                continue
+            for model in provider.models:
+                if model.enabled and model.id == item.model:
+                    match = (provider, model)
+                    break
+            if match:
+                break
+        if match is None:
+            return {"catalog_bridge": "unmatched"}
+        provider_obj, model_obj = match
+        ref = f"{provider_obj.id}/{model_obj.id}"
+        result = admin.select("vision", ref, reasoning=str(item.reasoning or "off"))
+        return {"catalog_bridge": "updated", "model_ref": ref, "catalog_revision": result.get("revision")}
+    except Exception as exc:  # noqa: BLE001 - bridge never breaks legacy output
+        return {"catalog_bridge": "error", "error_type": type(exc).__name__}
+
+
 def _handle_vision_action(args: argparse.Namespace, settings: Settings) -> int:
     store = load_vision_store(settings.vision_api_configs_path, settings.vision_prompts_path)
     if args.action == "vision-configs":
@@ -592,9 +644,14 @@ def _handle_vision_action(args: argparse.Namespace, settings: Settings) -> int:
             print(json.dumps({"ok": False, "error": f"config not found: {args.id}"}, ensure_ascii=False, indent=2))
             return 1
         save_vision_store(store, settings.vision_api_configs_path, settings.vision_prompts_path)
-        print(json.dumps({"ok": True, "selected_id": store.selected_api_config_id}, ensure_ascii=False, indent=2))
+        payload: dict[str, Any] = {"ok": True, "selected_id": store.selected_api_config_id}
+        payload.update(_control_cli_vision_catalog_bridge(settings, args.id))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if args.action == "vision-upsert-config":
+        existing = next((item for item in store.api_configs if item.id == args.id), None)
+        protocol = args.protocol or (existing.protocol if existing else "openai_chat")
+        reasoning = args.reasoning if args.reasoning is not None else (existing.reasoning if existing else None)
         store.upsert_api_config(
             VisionApiConfig(
                 id=args.id,
@@ -608,10 +665,20 @@ def _handle_vision_action(args: argparse.Namespace, settings: Settings) -> int:
                 prompt=args.prompt,
                 system_prompt=args.system_prompt,
                 api_key_env=args.api_key_env or None,
+                protocol=protocol,
+                reasoning=reasoning,
             )
         )
         save_vision_store(store, settings.vision_api_configs_path, settings.vision_prompts_path)
-        print(json.dumps({"ok": True, "id": args.id}, ensure_ascii=False, indent=2))
+        payload = {"ok": True, "id": args.id}
+        if args.protocol is not None:
+            payload["protocol"] = protocol
+        if args.reasoning is not None:
+            payload["reasoning"] = reasoning
+        bridge = _control_cli_vision_catalog_bridge(settings, args.id)
+        if bridge.get("catalog_bridge") != "not_configured":
+            payload.update(bridge)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if args.action == "vision-upsert-prompt":
         store.upsert_prompt(VisionPromptItem(id=args.id, name=args.name, content=args.content))

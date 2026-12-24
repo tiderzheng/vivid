@@ -20,6 +20,8 @@ analysis = Analysis(
         (str(project_root / "configs"), "configs"),
         (str(project_root / "tools"), "tools"),
         (str(project_root / "skill"), "skill"),
+        # Built Vite SPA (web/ -> app/web_ui_dist); served at / by app.web + app.web_ui_static.
+        (str(project_root / "app" / "web_ui_dist"), "app/web_ui_dist"),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

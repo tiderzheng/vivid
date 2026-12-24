@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..exceptions import VividError
 from ..services.media_store import newest_file, read_text_file
+from ..utils.source_policy import normalize_source
 from ..utils.subprocess_utils import command_env, run_command
 from ..utils.text import clean_transcript
 
@@ -35,6 +36,7 @@ class BilibiliAdapter:
     ) -> str | None:
         """获取Bilibili视频标题，用于项目命名"""
         try:
+            source = normalize_source(source)
             script_path = _resolve_script_path(self.script_path)
             command = [
                 sys.executable,
@@ -75,6 +77,7 @@ class BilibiliAdapter:
         bili_cookie: str | None = None,
         sessdata: str | None = None,
     ) -> Path:
+        source = normalize_source(source)
         script_path = _resolve_script_path(self.script_path)
         if shutil.which(ffmpeg_bin) is None and not Path(ffmpeg_bin).expanduser().exists():
             raise VividError(f"ffmpeg not found for Bilibili downloader: {ffmpeg_bin}")
@@ -114,6 +117,7 @@ class BilibiliAdapter:
         bili_cookie: str | None = None,
         sessdata: str | None = None,
     ) -> str | None:
+        source = normalize_source(source)
         script_path = _resolve_script_path(self.script_path)
         outdir = workdir / "artifacts" / "bilibili-subtitle"
         outdir.mkdir(parents=True, exist_ok=True)

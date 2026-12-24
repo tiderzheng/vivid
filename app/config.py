@@ -13,6 +13,12 @@ from .constants import (
     DEFAULT_MODEL,
     DEFAULT_SILICONFLOW_BASE,
 )
+from .models.runtime import (
+    normalize_model_ref,
+    normalize_optional_path,
+    normalize_reasoning_override,
+    validate_llm_max_chars,
+)
 from .services.ffmpeg_locator import resolve_ffmpeg_bin
 from .services.bili_cookie_store import load_bili_cookie
 
@@ -74,6 +80,39 @@ class Settings:
     calibration_user_prompt: str | None = None
     calibration_prompts_path: Path | None = None
     web_max_workers: int = 1
+    vision_protocol: str | None = None
+    vision_reasoning: str | None = None
+    models_config_path: Path | None = None
+    summary_model_ref: str | None = None
+    calibration_model_ref: str | None = None
+    vision_model_ref: str | None = None
+    summary_reasoning: str | None = None
+    calibration_reasoning: str | None = None
+
+    def __post_init__(self) -> None:
+        self.llm_max_chars = validate_llm_max_chars(self.llm_max_chars)
+        models_path = normalize_optional_path(self.models_config_path)
+        if models_path is None:
+            models_path = Path(self.repo_root).expanduser() / "configs" / "models" / "catalog.json"
+        self.models_config_path = models_path
+        self.summary_model_ref = normalize_model_ref(
+            self.summary_model_ref, field_name="summary_model_ref"
+        )
+        self.calibration_model_ref = normalize_model_ref(
+            self.calibration_model_ref, field_name="calibration_model_ref"
+        )
+        self.vision_model_ref = normalize_model_ref(
+            self.vision_model_ref, field_name="vision_model_ref"
+        )
+        self.summary_reasoning = normalize_reasoning_override(
+            self.summary_reasoning, field_name="summary_reasoning"
+        )
+        self.calibration_reasoning = normalize_reasoning_override(
+            self.calibration_reasoning, field_name="calibration_reasoning"
+        )
+        self.vision_reasoning = normalize_reasoning_override(
+            self.vision_reasoning, field_name="vision_reasoning"
+        )
 
 
 def load_settings() -> Settings:
@@ -84,6 +123,9 @@ def load_settings() -> Settings:
     )
     tools_root = repo_root.parent
     data_dir = Path(os.environ.get("VIVID_DATA_DIR", "data")).expanduser()
+    raw_llm_max_chars = os.environ.get("VIVID_LLM_MAX_CHARS")
+    if raw_llm_max_chars is None or not raw_llm_max_chars.strip():
+        raw_llm_max_chars = "8000"
     whisper_root = (
         Path(os.environ["VIVID_WHISPER_ROOT"]).expanduser()
         if os.environ.get("VIVID_WHISPER_ROOT")
@@ -120,7 +162,7 @@ def load_settings() -> Settings:
         else None,
         transcribe_timeout=int(os.environ.get("VIVID_TRANSCRIBE_TIMEOUT", "1800")),
         ocr_timeout=int(os.environ.get("VIVID_OCR_TIMEOUT", "1800")),
-        llm_max_chars=int(os.environ.get("VIVID_LLM_MAX_CHARS", "8000")),
+        llm_max_chars=validate_llm_max_chars(raw_llm_max_chars),
         siliconflow_base_url=os.environ.get("SILICONFLOW_BASE_URL", DEFAULT_SILICONFLOW_BASE),
         dashscope_base_url=os.environ.get("DASHSCOPE_BASE_URL", DEFAULT_DASHSCOPE_BASE),
         siliconflow_model=os.environ.get("VIVID_SILICONFLOW_MODEL") or None,
@@ -145,6 +187,8 @@ def load_settings() -> Settings:
         vision_api_path=os.environ.get("VIVID_VISION_API_PATH") or None,
         vision_api_key=os.environ.get("VIVID_VISION_API_KEY") or None,
         vision_model=os.environ.get("VIVID_VISION_MODEL") or None,
+        vision_protocol=os.environ.get("VIVID_VISION_PROTOCOL") or None,
+        vision_reasoning=os.environ.get("VIVID_VISION_REASONING") or None,
         vision_timeout=(
             int(os.environ["VIVID_VISION_TIMEOUT"])
             if os.environ.get("VIVID_VISION_TIMEOUT")
@@ -200,4 +244,13 @@ def load_settings() -> Settings:
                 str(repo_root / "configs" / "calibration" / "prompts.json"),
             )
         ),
+        models_config_path=(
+            normalize_optional_path(os.environ.get("VIVID_MODELS_CONFIG_FILE"))
+            or repo_root / "configs" / "models" / "catalog.json"
+        ),
+        summary_model_ref=os.environ.get("VIVID_SUMMARY_MODEL_REF") or None,
+        calibration_model_ref=os.environ.get("VIVID_CALIBRATION_MODEL_REF") or None,
+        vision_model_ref=os.environ.get("VIVID_VISION_MODEL_REF") or None,
+        summary_reasoning=os.environ.get("VIVID_SUMMARY_REASONING") or None,
+        calibration_reasoning=os.environ.get("VIVID_CALIBRATION_REASONING") or None,
     )

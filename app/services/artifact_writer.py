@@ -41,6 +41,7 @@ def save_artifacts(
         checkpoint_json=checkpoint_path(workdir),
         calibrated_cn_markdown=artifacts_dir / "calibrated_cn.md",
         calibrated_en_markdown=artifacts_dir / "calibrated_en.md",
+        transcript_segments_json=artifacts_dir / "transcript.segments.json",
     )
     vector_paths = write_vector_source_bundle(workdir, source, transcript, summary, artifacts_dir, calibration=calibration)
     bundle.vector_source_dir = vector_paths["vector_source_dir"]
@@ -49,6 +50,10 @@ def save_artifacts(
     bundle.vector_manifest_json = vector_paths["vector_manifest_json"]
     _write_text(bundle.quickread_markdown, rendered.rstrip() + "\n")
     _write_text(bundle.transcript_text, transcript.text.rstrip() + "\n")
+    _write_text(
+        bundle.transcript_segments_json,
+        json.dumps(transcript.to_segments_payload(), ensure_ascii=False, indent=2) + "\n",
+    )
     if calibration is not None:
         _write_text(bundle.calibrated_cn_markdown, format_calibrated_article(calibration.cn_text, language="zh") + "\n")
         _write_text(bundle.calibrated_en_markdown, format_calibrated_article(calibration.en_text, language="en") + "\n")
@@ -115,6 +120,9 @@ def save_artifacts(
                 "saved_files": {
                     "quickread_markdown": str(bundle.quickread_markdown),
                     "transcript_text": str(bundle.transcript_text),
+                    "transcript_segments_json": str(bundle.transcript_segments_json)
+                    if bundle.transcript_segments_json
+                    else None,
                     "vector_source_dir": str(bundle.vector_source_dir) if bundle.vector_source_dir else None,
                     "vector_document_json": str(bundle.vector_document_json) if bundle.vector_document_json else None,
                     "vector_chunks_jsonl": str(bundle.vector_chunks_jsonl) if bundle.vector_chunks_jsonl else None,

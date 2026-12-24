@@ -104,9 +104,17 @@ def test_web_index_renders(tmp_path, monkeypatch):
     monkeypatch.setattr("app.web.load_settings", lambda: settings)
     client = TestClient(app)
 
+    # The default root now serves the built Vite SPA (app/web_ui_dist); its shell is a single
+    # mount point plus hashed assets, with no inline legacy markup.
     response = client.get("/")
 
     assert response.status_code == 200
+    assert '<div id="root"></div>' in response.text
+    assert "/assets/" in response.text
+    # The previous single-page UI stays reachable under /legacy with its full markup.
+    legacy = client.get("/legacy")
+    assert legacy.status_code == 200
+    response = legacy
     assert "Vivid Web UI" in response.text
     assert "Whisper 模型" in response.text
     assert "历史任务" in response.text
@@ -130,7 +138,7 @@ def test_web_index_keeps_multiline_url_split_regex_escaped(tmp_path, monkeypatch
     monkeypatch.setattr("app.web.load_settings", lambda: settings)
     client = TestClient(app)
 
-    response = client.get("/")
+    response = client.get("/legacy")
 
     assert response.status_code == 200
     assert r"text.split(/\r?\n/)" in response.text
@@ -240,7 +248,13 @@ def test_web_default_vision_openai_can_be_saved(tmp_path, monkeypatch):
     assert bootstrap_response.status_code == 200
     defaults = bootstrap_response.json()["defaults"]
     assert defaults["vision_api_base"] == "https://api.example.com"
-    assert defaults["vision_api_key"] == "sk-test"
+    # SEC-04: the stored key is never returned by bootstrap; only its presence.
+    assert "vision_api_key" not in defaults
+    assert defaults["has_vision_api_key"] is True
+    assert "sk-test" not in bootstrap_response.text
+    # the POST response does not echo the key either
+    assert "vision_api_key" not in payload and payload["has_vision_api_key"] is True
+    assert "sk-test" not in response.text
     assert defaults["vision_model"] == "demo-vl"
     assert defaults["vision_prompt"] == "只返回字幕"
 
@@ -269,7 +283,12 @@ def test_web_default_summary_openai_can_be_saved(tmp_path, monkeypatch):
     assert bootstrap_response.status_code == 200
     defaults = bootstrap_response.json()["defaults"]
     assert defaults["summary_api_base"] == "https://llm.example.com/v1/chat/completions"
-    assert defaults["summary_api_key"] == "sk-summary"
+    # SEC-04: no key material in bootstrap or in the save response.
+    assert "summary_api_key" not in defaults
+    assert defaults["has_summary_api_key"] is True
+    assert "sk-summary" not in bootstrap_response.text
+    assert "summary_api_key" not in payload and payload["has_summary_api_key"] is True
+    assert "sk-summary" not in response.text
     assert defaults["summary_model"] == "demo-summary-model"
 
 
@@ -304,7 +323,9 @@ def test_web_summary_provider_management_selects_real_provider(tmp_path, monkeyp
     bootstrap_payload = bootstrap_response.json()
     assert bootstrap_payload["defaults"]["summary_provider_id"] == "provider-a"
     assert bootstrap_payload["defaults"]["summary_api_base"] == "https://provider-a.example.com/v1/chat/completions"
-    assert bootstrap_payload["defaults"]["summary_api_key"] == "sk-provider-a"
+    assert "summary_api_key" not in bootstrap_payload["defaults"]
+    assert bootstrap_payload["defaults"]["has_summary_api_key"] is True
+    assert "sk-provider-a" not in bootstrap_response.text
     assert bootstrap_payload["defaults"]["summary_model"] == "model-a"
     assert bootstrap_payload["options"]["summary_providers"]["selected_id"] == "provider-a"
 
@@ -351,7 +372,8 @@ def test_web_summary_provider_save_keeps_existing_key_when_input_is_blank(tmp_pa
     assert defaults["summary_provider_id"] == "provider-a"
     assert defaults["summary_provider_name"] == "Provider A Updated"
     assert defaults["summary_api_base"] == "https://provider-a.example.com/v2/chat/completions"
-    assert defaults["summary_api_key"] == "sk-provider-a"
+    assert "summary_api_key" not in defaults and defaults["has_summary_api_key"] is True
+    assert "sk-provider-a" not in bootstrap_response.text
     assert defaults["summary_model"] == "model-b"
 
     preferences = json.loads((settings.repo_root / "configs" / "web_ui" / "preferences.json").read_text(encoding="utf-8"))
@@ -617,7 +639,7 @@ def test_web_job_uses_saved_summary_provider_over_stale_form_values(tmp_path, mo
         "/api/jobs",
         data={
             "source_url": "https://example.com/demo",
-            "summary_api_base": "http://43.153.116.168:8080",
+            "summary_api_base": "http://203.0.113.10:8080",
             "summary_api_key": "sk-stale",
             "summary_model": "gpt-5.4-mini",
         },
@@ -793,7 +815,7 @@ def test_web_form_storage_excludes_ai_connection_fields(tmp_path, monkeypatch):
     monkeypatch.setattr("app.web.load_settings", lambda: settings)
     client = TestClient(app)
 
-    response = client.get("/")
+    response = client.get("/legacy")
 
     assert response.status_code == 200
     assert '"summary_api_base"' in response.text

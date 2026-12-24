@@ -20,3 +20,4 @@ class ArtifactBundle:
     vector_manifest_json: Path | None = None
     calibrated_cn_markdown: Path | None = None
     calibrated_en_markdown: Path | None = None
+    transcript_segments_json: Path | None = None
